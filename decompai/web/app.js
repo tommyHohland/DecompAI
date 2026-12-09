@@ -11,16 +11,21 @@ const stageNames = [
   ["strings", "Строки файла", "ASCII / UTF-16"],
   ["disassembly", "Дизассемблирование", "ASM"],
   ["ghidra", "Углублённый разбор", "Ghidra"],
+  ["sandbox", "Песочница Speakeasy", "Эмуляция"],
 ];
 const stateNames = {
   waiting: ["·", "Ожидание"], skipped: ["–", "Пропущено"],
   completed: ["✓", "Выполнено"], partial: ["~", "Частично"], failed: ["!", "Ошибка"],
-  timeout: ["!", "Лимит времени"], limit: ["!", "Лимит ресурсов"], unavailable: ["–", "Недоступно"],
+  timeout: ["!", "Лимит времени"], limit: ["!", "Остановлено по лимиту"], unavailable: ["–", "Недоступно"],
 };
 let report = null;
 let busy = false;
 let selectedFile = null;
 let deepMode = false;
+let sandboxMode = false;
+let reportMode = "quick";
+let sandboxReady = false;
+let sandboxEventsCache = {runId: null, events: []};
 let engine = null;
 let functionJob = null;
 const functionErrors = new Map();
@@ -51,6 +56,29 @@ function usePanel(id) {
 for (const tab of document.querySelectorAll(".tab")) tab.onclick = () => usePanel(tab.dataset.panel);
 for (const link of document.querySelectorAll('a[href="#stages"]')) link.onclick = () => usePanel("detection");
 
+function nativePE() {
+  return ["x86", "AMD64"].includes(report?.pe?.architecture);
+}
+function updateAnalyzeButton() {
+  const sandbox = byId("sandbox-optin").checked && sandboxReady;
+  byId("deep-label").textContent = sandbox ? "Полный анализ" : "Углублённый анализ";
+  const button = byId("deep-analyze");
+  button.disabled = busy || !report || !selectedFile || !engine?.available || !nativePE();
+  button.title = !report ? "Сначала загрузите файл"
+    : !nativePE() ? "Доступно для нативных x86/x64 PE"
+    : sandbox ? "Ghidra + Speakeasy: эмулятор, не граница безопасности"
+    : "Ghidra без запуска загруженной программы";
+  const repeat = byId("reanalyze");
+  const deepRepeat = reportMode === "deep";
+  repeat.disabled = busy || !report || !selectedFile || (deepRepeat && (!engine?.available || !nativePE()));
+  repeat.title = busy ? "Идёт анализ"
+    : !report ? "Сначала загрузите файл"
+    : !selectedFile ? "Файл больше не выбран в этой вкладке"
+    : deepRepeat && !engine?.available ? "Ghidra недоступна для повторного анализа"
+    : "Повторить анализ того же файла" + (deepRepeat ? " с Ghidra" : "");
+  byId("sandbox-note").hidden = !sandbox;
+}
+
 function showStages() {
   const rows = stageNames.map(([key, label, code]) => {
     const status = report ? report.stages[key] || "skipped" : "waiting";
@@ -75,8 +103,21 @@ function jumpToFinding(id) {
   node.scrollIntoView({block: "center"});
 }
 function showDetection() {
+  const sandbox = report?.sandbox;
+  const sandboxStatus = sandbox?.status;
+  const insufficient = sandbox?.data_status === "insufficient"
+    || sandbox?.anti_analysis?.data_status === "insufficient";
+  const suffix = sandboxStatus === "completed"
+    ? insufficient ? " Недостаточно данных: песочница не наблюдала выполнение программы."
+      : " Песочница Speakeasy выполнена."
+    : sandboxStatus === "limit" ? " Песочница Speakeasy остановлена по лимиту; результаты частичные."
+    : sandboxStatus === "unavailable" ? " Недостаточно данных: песочница Speakeasy недоступна."
+    : sandboxStatus === "failed" ? (insufficient
+      ? " Недостаточно данных: песочница не наблюдала выполнение программы."
+      : " Песочница Speakeasy завершилась ошибкой.")
+    : report?.route === "needs_sandbox" ? " Песочница не запускалась." : "";
   byId("notice").lastElementChild.textContent = report
-    ? report.reason + (report.route === "needs_sandbox" ? " Песочница не запускалась." : "")
+    ? report.reason + suffix
     : busy ? "Идёт статический анализ файла на этом компьютере."
            : "Файл анализируется на этом компьютере без запуска программы.";
   const matches = byId("matches");
@@ -141,7 +182,11 @@ function showDetails() {
   if (pe.subsystem) values.push(["Подсистема", pe.subsystem]);
   if (pe.timestamp_utc) values.push(["Метка времени PE", pe.timestamp_utc + " · " + pe.timestamp_note]);
   if (pe.export_count != null) values.push(["Количество экспортов", String(pe.export_count)]);
-  if (pe.overlay) values.push(["Overlay", hex(pe.overlay.offset) + " · " + formatSize(pe.overlay.size) + " · энтропия " + pe.overlay.entropy + " · область после секций, включая таблицу сертификатов"]);
+  if (pe.overlay) {
+    const scope = pe.overlay.includes_certificate_table
+      ? "область после секций, включая таблицу сертификатов" : "область после секций";
+    values.push(["Overlay", hex(pe.overlay.offset) + " · " + formatSize(pe.overlay.size) + " · энтропия " + pe.overlay.entropy + " · " + scope]);
+  }
   if (report.signature_check) {
     const labels = {verified: "Проверка пройдена", verification_failed: "Проверка не пройдена",
       unsigned: "Подпись отсутствует", unavailable: "Проверка недоступна",
@@ -208,9 +253,12 @@ function showHeuristic() {
   byId("heuristic-score").textContent = rating?.score ?? "—";
   byId("heuristic-meter").className = "heuristic-meter " + (rating?.level || "unavailable");
   byId("heuristic-level").textContent = rating ? levels[rating.level] || "" : "";
-  byId("heuristic-description").textContent = rating ? "Баллы подозрительных признаков, не вероятность заражения. Низкий балл не подтверждает безопасность." : (busy
+  const localMatch = (report?.findings || []).some(f => f.rule === "DATABASE_HEURISTIC_SHA256");
+  const description = rating ? "Баллы подозрительных признаков, не вероятность заражения. Низкий балл не подтверждает безопасность." : (busy
     ? deepMode ? "Ghidra восстанавливает функции и связи вызовов. Лимит — 120 секунд." : "Собираем статические признаки файла…"
     : "Оценка подозрительных признаков появится после проверки файла.");
+  byId("heuristic-description").textContent = description + (localMatch
+    ? " SHA-256 совпал с ранее зарегистрированным локальной эвристикой: баллы за это не начисляются, файл требует проверки." : "");
   const coverage = rating?.coverage;
   byId("heuristic-coverage").textContent = coverage
     ? "Покрытие эвристики: " + coverage.completed + " из " + coverage.total + " проверок завершено. " + (coverage.status === "limited"
@@ -241,11 +289,11 @@ function showHeuristic() {
     detailList(details, "Ограничения оценки", coverage.constraints);
     breakdown.append(details);
   }
-  const native = ["x86", "AMD64"].includes(report?.pe?.architecture);
-  byId("deep-analyze").disabled = busy || !report || !selectedFile || !engine?.available || !native;
-  byId("deep-analyze").title = report && !native ? "Доступно для нативных x86/x64 PE" : "Статический анализ без запуска загруженной программы";
-  byId("engine-status").textContent = busy && deepMode ? "Ghidra · анализируем код…" : engine?.available
-    ? "Ghidra " + engine.version + " · до 120 с" : engine ? "Ghidra не настроена · см. README" : "Ghidra · проверяем доступность";
+  byId("engine-status").textContent = busy && deepMode
+    ? sandboxMode ? "Ghidra + Speakeasy · анализ…" : "Ghidra · анализируем код…"
+    : engine?.available ? "Ghidra " + engine.version + " · до 120 с"
+    : engine ? "Ghidra не настроена · см. README" : "Ghidra · проверяем доступность";
+  updateAnalyzeButton();
 }
 
 function renderFunctionCode(parent, fn) {
@@ -356,9 +404,374 @@ function showGhidra() {
   if (["completed", "partial"].includes(deep.status)) renderCallGraph(graphSlot, deep, report.findings);
 }
 
+const SANDBOX_FILTERS = [
+  ["notable", "Значимые действия"],
+  ["all", "Все"],
+  ["file", "Файлы"],
+  ["registry", "Реестр"],
+  ["process", "Процессы"],
+  ["network", "Сеть"],
+  ["api", "API"],
+  ["error", "Ошибки"],
+];
+const SANDBOX_CATEGORIES = {
+  api: "API", file: "Файл", registry: "Реестр", process: "Процесс",
+  network: "Сеть", thread: "Поток", memory: "Память", module: "Модуль",
+  exception: "Исключение", error: "Ошибка",
+};
+const LEGACY_LOW_VALUE_APIS = new Set([
+  "beginpaint", "charnext", "charprev", "createfont", "defwindowproc", "deleteobject",
+  "dispatchmessage", "endpaint", "findresource", "formatmessage", "freeresource",
+  "getcommandline", "getcurrentprocess", "getcurrentprocessid", "getcurrentthreadid",
+  "getdiskfreespace", "getdrivetype", "getfileattributes", "getlasterror",
+  "getmodulehandle", "getobject", "getstartupinfo", "getstockobject", "getsystemmetrics",
+  "getsystemtime", "getsystemtimeasfiletime", "getwindowlong", "initcommoncontrols",
+  "loadresource", "localalloc", "localfree", "lockresource", "lstrcmp", "lstrcpy",
+  "lstrlen", "muldiv", "registerclassex", "selectobject", "setlasterror", "showwindow",
+  "sizeofresource", "updatewindow", "adjustwindowrect", "wsprintf",
+  "getkeystate", "getasynckeystate", "sleep", "ntdelayexecution", "gettickcount",
+  "queryperformancecounter",
+]);
+
+function sandboxCategory(event) {
+  return SANDBOX_CATEGORIES[event.type] || event.type || "Событие";
+}
+
+function sandboxApiKey(event) {
+  const name = String(event.subject || "").split(".").pop().toLowerCase();
+  return name.length > 1 && (name.endsWith("a") || name.endsWith("w")) ? name.slice(0, -1) : name;
+}
+
+function sandboxNotable(event) {
+  if (event.notable !== undefined) return event.notable !== false;
+  if (event.type !== "api") return true;
+  return !LEGACY_LOW_VALUE_APIS.has(sandboxApiKey(event));
+}
+
+function sandboxLegacyDescription(event) {
+  const details = event.details || {};
+  const subject = event.subject || "";
+  const path = details.path || subject;
+  const actions = {
+    directory_create: ["Создал папку", path],
+    directory_delete: ["Удалил папку", path],
+    create: ["Создал файл", path],
+    open: ["Открыл файл", path],
+    write: ["Записал файл", path],
+    read: ["Прочитал файл", path],
+    delete: ["Удалил файл", path],
+    drop: ["Извлёк файл", path],
+  };
+  if (event.type === "file" && actions[event.action]) {
+    const [verb, target] = actions[event.action];
+    return verb + (target ? ": " + target : "");
+  }
+  if (event.type === "process" && event.action === "create") {
+    return "Запустил процесс" + (details.command_line || path ? ": " + (details.command_line || path) : "");
+  }
+  if (event.type === "registry") {
+    const labels = {
+      create_key: "Создал раздел реестра", open_key: "Открыл раздел реестра",
+      read_value: "Прочитал значение реестра", write_value: "Записал значение реестра",
+      delete_key: "Удалил раздел реестра", delete_value: "Удалил значение реестра",
+      list_subkeys: "Прочитал подразделы реестра",
+    };
+    const target = [path, details.value_name].filter(Boolean).join("\\");
+    return (labels[event.action] || "Обращение к реестру") + (target ? ": " + target : "");
+  }
+  if (event.type === "network") {
+    if (event.action === "dns") {
+      return "Запросил DNS" + (details.query || path ? ": " + (details.query || path) : "")
+        + (details.response ? " → " + details.response : "");
+    }
+    return "Сетевое обращение" + (subject ? ": " + subject : "");
+  }
+  if (event.type === "module") return "Загрузил модуль" + (subject ? ": " + subject : "");
+  if (event.type === "thread") return event.action === "inject" ? "Внедрил поток в процесс" : "Создал поток";
+  if (event.type === "memory") {
+    const labels = {alloc: "Выделил память", write: "Записал данные в память", read: "Прочитал данные из памяти",
+      protect: "Изменил защиту памяти", free: "Освободил память"};
+    const size = details.size != null ? details.size + " байт" : "";
+    return (labels[event.action] || "Операция с памятью") + (size ? ": " + size : "");
+  }
+  if (event.type === "error") {
+    return "Ошибка" + (details.message ? ": " + details.message : subject ? ": " + subject : "");
+  }
+  if (event.type === "api") {
+    const args = Array.isArray(details.args)
+      ? details.args.slice(0, 2).map(a => (a.name || "arg") + "=" + (a.display ?? a.value ?? "?")).join(", ")
+      : "";
+    return "Вызвал " + (subject || "API") + (args ? " (" + args + ")" : "");
+  }
+  return [event.type || "Событие", event.action, subject].filter(Boolean).join(": ");
+}
+
+function sandboxDescription(event) {
+  if (typeof event.description === "string" && event.description.trim()) return event.description;
+  return sandboxLegacyDescription(event);
+}
+
+function sandboxLimitText(limit) {
+  const names = {
+    api_call_limit: "лимит API-вызовов",
+    api_loop_limit: "лимит повторных API-вызовов",
+    instruction_limit: "лимит инструкций",
+    per_run_time_limit: "лимит времени запуска",
+    total_time_limit: "общий лимит времени",
+    memory_limit: "лимит памяти",
+    parent_timeout: "тайм-аут эмуляции",
+    parent_memory_limit: "лимит памяти процесса",
+  };
+  let text = names[limit.type] || limit.type || "лимит";
+  if (limit.limit != null) text += " · значение " + limit.limit;
+  if (limit.api) text += " · последний API " + limit.api;
+  return text;
+}
+
+function sandboxCanonicalAction(text) {
+  let value = String(text || "").trim();
+  value = value.split(" → ")[0].trim();
+  value = value.replace(/\s+\((?:[^()]*?(?:CREATE_|GENERIC_|OPEN_|TRUNCATE_|запись|чтение)[^()]*)\)\s*$/, "").trim();
+  return value;
+}
+
+function sandboxDetailsText(event) {
+  const details = event.details || {};
+  const parts = [];
+  if (event.type === "api" && Array.isArray(details.args) && details.args.length) {
+    parts.push(details.args.map(a => (a.name || "arg") + "=" + (a.display ?? a.value ?? "?")).join(", "));
+  } else {
+    for (const key of ["path", "command_line", "value_name", "query", "response", "server",
+      "method", "proto", "open_flags", "access_flags", "size", "sha256", "stored_name",
+      "message", "api_name", "limit"]) {
+      const value = details[key];
+      if (value == null || value === "") continue;
+      parts.push(key + "=" + (Array.isArray(value) ? value.join(", ") : String(value)));
+    }
+  }
+  if (details.return_value != null) parts.push("return=" + details.return_value);
+  if (!parts.length && Object.keys(details).length) parts.push(JSON.stringify(details));
+  return parts.join(" · ").slice(0, 300);
+}
+
+function sandboxKeyActions(events) {
+  const selected = new Map();
+  const order = [];
+  for (const event of events) {
+    let key = false;
+    if (["file", "registry", "process", "network", "error"].includes(event.type)) key = true;
+    else if (event.type === "thread" && event.action === "inject") key = true;
+    else if (event.type === "api" && event.notable !== false) {
+      key = /^(Запустил процесс|Открыл приложение|Создал службу|Проверил наличие отладчика|Открыл URL|Запросил DNS|Зашифровал|Расшифровал|Внедрил поток|Создал поток в чужом процессе)/.test(sandboxDescription(event));
+    }
+    if (!key) continue;
+    const action = sandboxCanonicalAction(sandboxDescription(event));
+    if (!action) continue;
+    if (!selected.has(action)) {
+      selected.set(action, event);
+      order.push(action);
+    } else if (selected.get(action).type === "api" && event.type !== "api") {
+      selected.set(action, event);
+    }
+  }
+  return order.slice(0, 12).map(action => selected.get(action));
+}
+
+function renderSandboxEvents(events, slot) {
+  slot.replaceChildren();
+  if (!events.length) return slot.append(empty("Событий в журнале нет."));
+  const counters = new Map();
+  for (const event of events) {
+    if (event.type === "api") counters.set(event.subject, (counters.get(event.subject) || 0) + 1);
+  }
+  const top = [...counters.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
+  if (top.length) detailList(slot, "Частые API", top.map(([name, count]) => name + " · " + count));
+
+  const keyActions = sandboxKeyActions(events);
+  if (keyActions.length) {
+    const block = element("div", undefined, "key-actions");
+    block.append(element("h3", "Ключевые действия"));
+    const list = element("ol");
+    for (const event of keyActions) {
+      const item = element("li");
+      item.append(element("span", "#" + (event.seq ?? "—"), "event-seq"), element("span", sandboxDescription(event)));
+      list.append(item);
+    }
+    block.append(list);
+    slot.append(block);
+  }
+
+  const structured = new Set(events.filter(event => event.type !== "api")
+    .map(event => sandboxCanonicalAction(sandboxDescription(event))).filter(Boolean));
+  const isDerivedApi = event => event.type === "api"
+    && structured.has(sandboxCanonicalAction(sandboxDescription(event)));
+
+  let filter = "notable";
+  const toolbar = element("div", undefined, "event-toolbar");
+  const buttons = new Map();
+  for (const [value, label] of SANDBOX_FILTERS) {
+    const button = element("button", label, "event-filter");
+    button.type = "button";
+    button.dataset.filter = value;
+    button.onclick = () => { filter = value; paint(); };
+    buttons.set(value, button);
+    toolbar.append(button);
+  }
+  const count = element("span", "", "event-count");
+  toolbar.append(count);
+  slot.append(toolbar);
+  const tableSlot = element("div");
+  slot.append(tableSlot);
+
+  function matches(event) {
+    if (filter === "all") return true;
+    if (filter === "notable") return sandboxNotable(event) && !isDerivedApi(event);
+    if (filter === "api") return event.type === "api";
+    if (filter === "error") return event.type === "error";
+    return event.type === filter;
+  }
+
+  function paint() {
+    for (const [value, button] of buttons) button.setAttribute("aria-pressed", String(value === filter));
+    const filtered = events.filter(matches);
+    count.textContent = "Событий: " + filtered.length + " из " + events.length;
+    tableSlot.replaceChildren();
+    if (!filtered.length) {
+      tableSlot.append(empty("В этом фильтре событий нет."));
+      return;
+    }
+    const groups = [];
+    for (const event of filtered) {
+      const text = sandboxDescription(event);
+      const key = [event.type, event.action, event.type === "api" ? event.subject || "" : "", text].join("|");
+      const last = groups[groups.length - 1];
+      if (last && last.key === key) {
+        last.events.push(event);
+        last.last = event;
+      } else {
+        groups.push({key, events: [event], first: event, last: event});
+      }
+    }
+    const shown = groups.slice(0, 800);
+    const scroll = element("div", undefined, "event-scroll");
+    const table = element("table", undefined, "event-table");
+    const head = element("tr");
+    for (const title of ["#", "Что произошло", "Категория", "API / тип", "Детали"]) head.append(element("th", title));
+    const thead = element("thead");
+    thead.append(head);
+    table.append(thead);
+    const rows = element("tbody");
+    for (const group of shown) {
+      const event = group.first;
+      const description = element("td", undefined, "event-description");
+      description.append(element("span", sandboxDescription(event)));
+      if (group.events.length > 1) description.append(element("span", "× " + group.events.length, "event-repeat"));
+      const category = sandboxCategory(event);
+      const categoryCell = element("td");
+      categoryCell.append(element("span", category, "event-category cat-" + (event.type || "other")));
+      const api = event.type === "api" ? event.subject
+        : event.type === "error" ? ((event.details || {}).api_name || "error")
+        : [event.type, event.action].filter(Boolean).join(".");
+      const row = element("tr");
+      row.append(element("td", String(event.seq ?? "—"), "event-seq"), description, categoryCell,
+        element("td", api || "—", "event-api"), element("td", sandboxDetailsText(event)));
+      rows.append(row);
+    }
+    table.append(rows);
+    scroll.append(table);
+    tableSlot.append(scroll);
+    if (groups.length > shown.length) {
+      tableSlot.append(empty("Показаны первые " + shown.length + " строк из " + groups.length
+        + ". Полный журнал — в events.jsonl."));
+    }
+  }
+  paint();
+}
+
+async function loadSandboxEvents(runId, slot) {
+  if (sandboxEventsCache.runId !== runId) {
+    slot.append(empty("Загружаем журнал событий…"));
+    try {
+      const response = await fetch("/sandbox/" + runId + "/events.jsonl");
+      if (!response.ok) throw new Error("Не удалось загрузить журнал событий.");
+      const text = await response.text();
+      const events = [];
+      for (const line of text.split("\n")) {
+        if (!line.trim()) continue;
+        try { events.push(JSON.parse(line)); } catch { /* Ignore a truncated final line. */ }
+      }
+      sandboxEventsCache = {runId, events};
+    } catch (error) {
+      slot.replaceChildren(empty(error.message || "Журнал событий недоступен."));
+      return;
+    }
+  }
+  if (report?.sandbox?.run_id === runId) renderSandboxEvents(sandboxEventsCache.events, slot);
+}
+
+function showSandbox() {
+  const body = byId("sandbox-content");
+  body.replaceChildren();
+  const sandbox = report?.sandbox;
+  if (!report) return body.append(empty("Загрузите файл и выберите «Полный анализ» с включённой песочницей."));
+  if (!sandbox) return body.append(empty("Песочница не запускалась."));
+  body.append(element("p", sandbox.reason || "", "notice"));
+  if (sandbox.status === "skipped" || sandbox.run_id == null) return;
+  const [icon, label] = stateNames[sandbox.status] || ["!", sandbox.status || "неизвестно"];
+  const backend = sandbox.backend || {};
+  const counts = sandbox.counts || {};
+  const anti = sandbox.anti_analysis || {};
+  const antiText = anti.data_status === "insufficient"
+    ? "Недостаточно данных"
+    : anti.suspected ? "возможно · уверенность " + (anti.confidence || "low") : "не обнаружено";
+  const values = [
+    ["Статус", icon + " " + label],
+    ["Backend", backend.name ? backend.name + " " + (backend.version || "") + " · " + (backend.mode || "emulation") : "—"],
+    ["Время эмуляции", Number(sandbox.runtime_seconds || 0).toFixed(3).replace(".", ",") + " с"],
+    ["События", String(sandbox.event_count ?? 0) + (sandbox.events_truncated ? " · обрезано" : "")],
+    ["API-вызовы", String(sandbox.api_calls ?? "—")],
+    ["Взаимодействия", String(sandbox.interaction_count ?? "—")],
+    ["Файлы / реестр / процессы / сеть", [counts.file, counts.registry, counts.process, counts.network].map(v => v ?? 0).join(" / ")],
+    ["Анти-анализ", antiText],
+  ];
+  if (sandbox.execution_limit) values.push(["Ограничение", sandboxLimitText(sandbox.execution_limit)]);
+  if (sandbox.partial) values.push(["Результаты", "частичные"]);
+  if (sandbox.emulator?.arch) values.push(["Архитектура эмулятора", sandbox.emulator.arch]);
+  if (sandbox.isolation?.network) values.push(["Сеть", sandbox.isolation.network]);
+  const table = element("dl");
+  for (const [key, value] of values) table.append(element("dt", key), element("dd", value));
+  body.append(table);
+  if (anti.reasons?.length) detailList(body, "Причины анти-анализа", anti.reasons.map(r => r.message + (r.severity ? " · " + r.severity : "")));
+  if (anti.caveats?.length) detailList(body, "Ограничения интерпретации", anti.caveats);
+  if (anti.recommendation) body.append(empty("Рекомендация: " + anti.recommendation));
+  if (sandbox.dropped_files?.length) detailList(body, "Упавшие файлы", sandbox.dropped_files.map(f =>
+    f.path + " · " + formatSize(f.size) + " · SHA-256 " + (f.sha256 || "—") + (f.stored ? " · сохранён" : " · не сохранён")));
+  if (sandbox.warnings?.length) detailList(body, "Предупреждения", sandbox.warnings);
+  if (sandbox.errors?.length) detailList(body, "Ошибки", sandbox.errors.map(e =>
+    (e.api_name ? e.api_name + ": " : "") + (e.message || e.type || "ошибка")));
+  if (/^[a-f0-9]{32}$/.test(sandbox.run_id)) {
+    const links = element("div", undefined, "sandbox-links");
+    links.append(element("span", "Артефакты: "));
+    for (const name of ["sandbox.json", "events.jsonl", "summary.txt", "trace.json"]) {
+      const link = element("a", name);
+      link.href = "/sandbox/" + sandbox.run_id + "/" + name;
+      link.download = "";
+      links.append(link);
+    }
+    body.append(links);
+    body.append(element("h2", "События эмуляции", "panel-title"));
+    const slot = element("div");
+    body.append(slot);
+    loadSandboxEvents(sandbox.run_id, slot);
+  }
+}
+
 function updateReport(file) {
   let status = "Ожидание файла", tone = "";
-  if (busy) { status = deepMode ? "Углублённый анализ Ghidra…" : "Анализируем файл…"; tone = "busy"; }
+  if (busy) {
+    status = sandboxMode ? "Полный анализ: Ghidra + песочница…" : deepMode ? "Углублённый анализ Ghidra…" : "Анализируем файл…";
+    tone = "busy";
+  }
   if (report) {
     status = capitalize(report.verdict);
     if (report.findings.some(f => f.kind === "known_sample")) tone = "bad";
@@ -387,6 +800,7 @@ function updateReport(file) {
   showEvidence();
   showHeuristic();
   showGhidra();
+  showSandbox();
 }
 
 function showError(text) {
@@ -399,11 +813,20 @@ async function analyzeFiles(files, mode = "quick") {
   const file = files[0];
   if (file.size > 32 * 1024 * 1024) return showError("Файл превышает лимит 32 МиБ. Выберите файл меньшего размера.");
   showError("");
-  const previous = mode === "deep" ? report : null;
+  const useSandbox = mode === "deep" && byId("sandbox-optin").checked && sandboxReady;
+  const sameFile = Boolean(selectedFile && file && selectedFile.name === file.name
+    && selectedFile.size === file.size
+    && (selectedFile.lastModified === undefined || file.lastModified === undefined
+      || selectedFile.lastModified === file.lastModified));
+  const previous = sameFile ? report : null;
+  const previousMode = reportMode;
+  const previousDeepMode = deepMode;
+  const previousSandboxMode = sandboxMode;
   selectedFile = file;
   functionErrors.clear();
   deepMode = mode === "deep";
-  report = null;
+  sandboxMode = useSandbox;
+  if (!sameFile) report = null;
   busy = true;
   byId("browse").disabled = true;
   usePanel("detection");
@@ -415,14 +838,18 @@ async function analyzeFiles(files, mode = "quick") {
   try {
     const response = await fetch("/api/analyze", {method: "POST", headers: {
       "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(file.name),
-      "X-Analysis-Mode": mode,
+      "X-Analysis-Mode": mode, "X-Sandbox": useSandbox ? "1" : "0",
     }, body: file});
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Ошибка анализа.");
     report = result;
-    if (mode === "deep") usePanel("ghidra-panel");
+    reportMode = mode;
+    if (mode === "deep") usePanel(useSandbox ? "sandbox-panel" : "ghidra-panel");
   } catch (err) {
     report = previous;
+    reportMode = previousMode;
+    deepMode = previousDeepMode;
+    sandboxMode = previousSandboxMode;
     showError(err instanceof TypeError ? "Связь с локальным анализатором прервана. Повторите загрузку." : err.message);
   } finally {
     clearInterval(timer);
@@ -432,8 +859,16 @@ async function analyzeFiles(files, mode = "quick") {
     updateReport();
   }
 }
+
+function reanalyze() {
+  if (!selectedFile || !report || busy) return;
+  analyzeFiles([selectedFile], reportMode);
+}
+
 byId("browse").onclick = () => byId("file").click();
+byId("reanalyze").onclick = reanalyze;
 byId("deep-analyze").onclick = () => { if (selectedFile) analyzeFiles([selectedFile], "deep"); };
+byId("sandbox-optin").onchange = () => updateAnalyzeButton();
 byId("file").onchange = e => {
   const files = Array.from(e.target.files);
   e.target.value = "";
@@ -458,3 +893,23 @@ updateReport();
 fetch("/api/engine").then(r => { if (!r.ok) throw new Error(); return r.json(); })
   .then(value => { engine = value; showHeuristic(); refreshFunctionRequests(); })
   .catch(() => { engine = {available: false}; showHeuristic(); });
+fetch("/api/sandbox").then(r => { if (!r.ok) throw new Error(); return r.json(); })
+  .then(value => {
+    sandboxReady = value.ready === true;
+    const option = byId("sandbox-optin");
+    option.disabled = !sandboxReady;
+    if (!sandboxReady) option.checked = false;
+    const version = value.speakeasy?.version ? " " + value.speakeasy.version : "";
+    byId("sandbox-status").textContent = sandboxReady
+      ? "Speakeasy" + version + " · эмуляция, до 30 с"
+      : value.python?.supported === false ? "Speakeasy требует Python 3.10+"
+      : "Speakeasy не установлен · optional extra";
+    byId("sandbox-status").title = (value.notes || []).join(" ");
+    updateAnalyzeButton();
+  })
+  .catch(() => {
+    sandboxReady = false;
+    byId("sandbox-optin").disabled = true;
+    byId("sandbox-status").textContent = "Speakeasy · готовность не определена";
+    updateAnalyzeButton();
+  });

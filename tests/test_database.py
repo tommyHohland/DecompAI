@@ -19,13 +19,14 @@ import psycopg
 from psycopg import sql
 
 from decompai import database, heuristics
-from decompai.cli import analyze
+from decompai.pipeline import analyze
 from decompai.static_analysis.certificates import extract_certificates
+from decompai.static_analysis.properties import inspect_properties
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/empty.exe"
 
 
-def signed_fixture():
+def signed_fixture(prefix=b""):
     data = bytearray(EXAMPLE.read_bytes())
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "DecompAI inert test")])
@@ -36,8 +37,9 @@ def signed_fixture():
             .sign(key, hashes.SHA256()))
     blob = (pkcs7.PKCS7SignatureBuilder().set_data(b"inert test container")
             .add_signer(cert, key, hashes.SHA256()).sign(serialization.Encoding.DER, []))
-    record = struct.pack("<IHH", len(blob) + 8, 0x200, 2) + blob
-    record += b"\0" * (-len(record) % 8)
+    body = struct.pack("<IHH", len(blob) + 8, 0x200, 2) + blob
+    body += b"\0" * (-len(body) % 8)
+    record = prefix + body
     nt = struct.unpack_from("<I", data, 60)[0]
     struct.pack_into("<II", data, nt + 24 + 112 + 4 * 8, len(data), len(record))
     return bytes(data) + record, cert.fingerprint(hashes.SHA256()).hex()
@@ -53,6 +55,39 @@ class CertificateTests(unittest.TestCase):
         damaged = dict(stages={}, warnings=[])
         extract_certificates(data[:-20], damaged)
         self.assertEqual(damaged["stages"]["certificates"], "partial")
+
+    def test_unknown_certificate_type_does_not_hide_later_record(self):
+        unknown = struct.pack("<IHH", 8, 0x100, 1)  # X.509 entry, not PKCS#7 signed data
+        data, digest = signed_fixture(prefix=unknown)
+        report = dict(stages={}, warnings=[])
+        extract_certificates(data, report)
+        self.assertEqual(report["certificates"][0]["sha256"], digest)
+        self.assertEqual(report["stages"]["certificates"], "partial")
+        self.assertTrue(any("неизвестного типа" in warning for warning in report["warnings"]))
+
+    def test_overlay_flag_reflects_certificate_directory(self):
+        data, _ = signed_fixture()
+        report = dict(stages={}, warnings=[], limits=[])
+        inspect_properties(data, Path("fixture.exe"), report)
+        self.assertTrue(report["properties"]["pe"]["overlay"]["includes_certificate_table"])
+
+
+class ConfigurationTests(unittest.TestCase):
+    def test_malformed_configuration_degrades_without_crashing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "database.json"
+            for payload in ("{not json", "123", '["not", "an", "object"]'):
+                with self.subTest(payload=payload):
+                    path.write_text(payload, encoding="utf-8")
+                    with patch.dict(os.environ, {"DECOMPAI_DB_CONFIG": str(path)}):
+                        with self.assertRaises(ValueError):
+                            database.configuration()
+                        report = dict(sha256="a" * 64, warnings=[], stages={})
+                        database.prepare(report, Path(tmp))
+                        self.assertEqual(report["database"]["status"], "failed")
+                        database.save_analysis(report)
+                        self.assertEqual(report["database"]["storage"], "failed")
+                        self.assertIn("конфигурац", report["warnings"][-1].lower())
 
 
 @unittest.skipUnless(os.environ.get("DECOMPAI_TEST_DATABASE") == "1", "PostgreSQL integration opt-in")

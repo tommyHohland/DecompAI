@@ -15,7 +15,7 @@ class InputError(ValueError):
         self.status = status
 
 
-def parse_headers(data):
+def parse_headers(data, pe=None):
     if len(data) < 64 or data[:2] != b"MZ":
         raise InputError("Отсутствует полный DOS-заголовок MZ.")
     nt = struct.unpack_from("<I", data, 0x3c)[0]
@@ -38,7 +38,8 @@ def parse_headers(data):
     if dirs > (opt_size - dir_offset) // 8:
         raise InputError("Каталоги данных выходят за границы опционального заголовка.")
     try:
-        pe = pefile.PE(data=data, fast_load=True)
+        if pe is None:
+            pe = pefile.PE(data=data, fast_load=True)
     except pefile.PEFormatError as exc:
         raise InputError(f"Ошибка структуры PE: {exc}") from exc
     if pe.OPTIONAL_HEADER.Subsystem not in (2, 3) or flags & 0x1000:

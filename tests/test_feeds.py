@@ -1,4 +1,5 @@
 """Feed fixtures contain only inert rules and synthetic indicators."""
+import argparse
 import hashlib
 import io
 import json
@@ -47,6 +48,12 @@ def fixture_download(url, **kwargs):
 
 
 class FeedTests(unittest.TestCase):
+    def test_hours_argument_validation(self):
+        self.assertEqual(feeds.hours("48"), 48)
+        for value in ("0", "169", "abc", ""):
+            with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
+                feeds.hours(value)
+
     def test_api_status_and_shape(self):
         for payload in [dict(query_status="no_api_key"), {}, [],
                         dict(query_status="ok", data={}), dict(query_status="ok", data=[None])]:

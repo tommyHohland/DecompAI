@@ -21,6 +21,32 @@ def main():
     scan.add_argument("--static-only", action="store_true")
     scan.add_argument("--deep", action="store_true", help="Дополнить статику разбором Ghidra без запуска EXE")
     scan.add_argument("--trace", type=Path, help="Сопоставить адреса из нормализованной записи JSON с EXE")
+    sandbox = commands.add_parser("sandbox", help="Изолированно эмулировать образец (без нативного запуска)")
+    sandbox_commands = sandbox.add_subparsers(dest="sandbox_command", required=True)
+    sandbox_check = sandbox_commands.add_parser("check", help="Проверить готовность песочницы")
+    sandbox_check.add_argument("--json", action="store_true", help="Вывести результат в JSON")
+    sandbox_run = sandbox_commands.add_parser("run", help="Запустить образец в эмуляторе")
+    sandbox_run.add_argument("file", type=Path)
+    sandbox_run.add_argument("--out", type=Path, default=Path("out"))
+    sandbox_run.add_argument("--timeout", type=float, default=30.0,
+                             help="Лимит эмуляции в секундах (по умолчанию 30)")
+    sandbox_run.add_argument("--memory-mb", type=int, default=512,
+                             help="Лимит RSS worker-процесса в МиБ (по умолчанию 512)")
+    sandbox_run.add_argument("--api-calls", type=int, default=5000,
+                             help="Лимит API-вызовов (по умолчанию 5000)")
+    sandbox_run.add_argument("--events", type=int, default=5000,
+                             help="Лимит событий в отчёте (по умолчанию 5000)")
+    sandbox_run.add_argument("--deep", action="store_true",
+                             help="Собирать память, покрытие и динамический код (медленнее)")
+    sandbox_run.add_argument("--children", action="store_true",
+                             help="Также эмулировать созданные процессы")
+    sandbox_run.add_argument("--exports", action="store_true",
+                             help="Также эмулировать экспорты PE")
+    sandbox_run.add_argument("--no-dropped", action="store_true",
+                             help="Не сохранять упавшие файлы")
+    sandbox_show = sandbox_commands.add_parser("show", help="Показать сохранённый отчёт песочницы")
+    sandbox_show.add_argument("run", type=Path, help="Каталог запуска или sandbox.json")
+    sandbox_show.add_argument("--json", action="store_true", help="Вывести sandbox.json целиком")
     ui = commands.add_parser("ui", help="Открыть локальный интерфейс в браузере")
     ui.add_argument("--port", type=int, choices=range(0, 65536), metavar="PORT", default=8765)
     ui.add_argument("--out", type=Path, default=Path("out"))
@@ -36,6 +62,9 @@ def main():
         except (psycopg.Error, OSError, ValueError, KeyError) as exc:
             parser.exit(2, "Операция с базой завершилась ошибкой (" + type(exc).__name__ + ").\n")
         return 0
+    if args.command == "sandbox":
+        from .sandbox.cli import sandbox_command
+        return sandbox_command(args)
     if args.command == "ui":
         from .ui import serve
         try:

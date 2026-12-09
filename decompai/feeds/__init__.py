@@ -1,4 +1,5 @@
 """Transactional indicator update service for decompai db update."""
+import argparse
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,10 +49,20 @@ def update(config, only=None, config_path=None, hours=168, force=False):
     return dict(status="completed", sources=result)
 
 
+def hours(value):
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("ожидается целое число часов") from exc
+    if not 1 <= number <= 168:
+        raise argparse.ArgumentTypeError("окно должно быть от 1 до 168 часов")
+    return number
+
+
 def add_command(subparsers):
     parser = subparsers.add_parser("update", help="Обновить YARA Forge full и базы MalwareBazaar")
     parser.add_argument("--only", nargs="+", choices=SOURCES, help="Обновить только выбранные источники")
     parser.add_argument("--config", type=Path, help="JSON с malwarebazaar_api_key (по умолчанию ~/.config/decompai/feeds.json)")
-    parser.add_argument("--hours", type=int, choices=range(1, 169), metavar="1..168", default=168,
+    parser.add_argument("--hours", type=hours, metavar="1..168", default=168,
                         help="Окно recent_detections, по умолчанию 168 часов")
     parser.add_argument("--force", action="store_true", help="Перекомпилировать даже неизменившийся архив YARA")

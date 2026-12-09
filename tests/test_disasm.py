@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -91,6 +92,9 @@ class ExportTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.env = patch.dict(os.environ, {"DECOMPAI_DB_CONFIG": ""})
+        self.env.start()
+        self.addCleanup(self.env.stop)
         self.out = Path(self.temp.name)
         self.pid = EXAMPLES / "pid.exe"
         self.sha = hashlib.sha256(self.pid.read_bytes()).hexdigest()
@@ -142,7 +146,7 @@ class ExportTests(unittest.TestCase):
         path = self.out / "events.json"
         path.write_text(json.dumps(dict(sample_sha256=digest or self.sha, events=events)))
         report, folder = analyze(self.pid, self.out, trace_path=path)
-        return report, (folder / "findings.txt").read_text()
+        return report, (folder / "findings.txt").read_text(encoding="utf-8")
 
     def test_relocated_trace_and_event_without_address(self):
         first = dict(source="test sensor", record_id="1", kind="process_access", mode="test",

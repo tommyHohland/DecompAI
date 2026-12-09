@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .pipeline import analyze
+from .sandbox.emulator import check_environment
 from .static_analysis.supervisor import MAX_BYTES
 from .ghidra import availability
 from .ghidra.functions import decompile, load_request
@@ -21,6 +22,18 @@ ASSETS = {
     "/app.js": ("app.js", "text/javascript"),
 }
 DOWNLOAD = re.compile(r"/reports/([a-f0-9]{32})/(report\.json|findings\.txt)")
+SANDBOX_ASSET = re.compile(
+    r"/sandbox/([a-f0-9]{32})/(sandbox\.json|events\.jsonl|summary\.txt|trace\.json"
+    r"|raw/(?:worker\.json|stdout\.log|stderr\.log))"
+)
+
+
+def sandbox_mime(name):
+    if name.endswith(".json"):
+        return "application/json"
+    if name == "events.jsonl":
+        return "application/x-ndjson"
+    return "text/plain"
 
 
 class LocalServer(ThreadingHTTPServer):
@@ -71,6 +84,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, (WEB / file).read_bytes(), mime)
         elif path == "/api/engine":
             self.reply(200, json.dumps(availability(), ensure_ascii=False).encode())
+        elif path == "/api/sandbox":
+            self.reply(200, json.dumps(check_environment(), ensure_ascii=False).encode())
         else:
             match = DOWNLOAD.fullmatch(path)
             if match:
@@ -81,8 +96,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.error(404, "Отчёт недоступен.")
                     return
                 self.reply(200, body, "application/json" if name == "report.json" else "text/plain", name)
-            else:
-                self.error(404, "Страница не найдена.")
+                return
+            match = SANDBOX_ASSET.fullmatch(path)
+            if match:
+                run_id, name = match.groups()
+                try:
+                    body = (self.server.out / "sandbox" / run_id / name).read_bytes()
+                except OSError:
+                    self.error(404, "Отчёт песочницы недоступен.")
+                    return
+                self.reply(200, body, sandbox_mime(name))
+                return
+            self.error(404, "Страница не найдена.")
 
     def do_POST(self):
         if not self.local_request():
@@ -113,6 +138,11 @@ class Handler(BaseHTTPRequestHandler):
         mode = self.headers.get("X-Analysis-Mode", "quick")
         if mode not in ("quick", "deep"):
             return self.error(400, "Неизвестный режим анализа.")
+        sandbox = self.headers.get("X-Sandbox", "0")
+        if sandbox not in ("0", "1"):
+            return self.error(400, "Некорректный параметр песочницы.")
+        if sandbox == "1" and mode != "deep":
+            return self.error(400, "Песочница доступна только вместе с углублённым анализом.")
         filename = unquote(self.headers.get("X-File-Name", "")).replace("\\", "/").split("/")[-1]
         if not function_request and (not filename or len(filename) > 255 or not filename.isprintable()):
             return self.error(400, "Некорректное имя файла.")
@@ -136,11 +166,15 @@ class Handler(BaseHTTPRequestHandler):
                                                  self.headers.get("X-Function-RVA", ""))
                     report = decompile(path, original, rva, Path(tmp), self.server.out)
                 else:
-                    report, _ = analyze(path, self.server.out, display_name=filename, deep=mode == "deep")
+                    report, _ = analyze(path, self.server.out, display_name=filename,
+                                        deep=mode == "deep", sandbox=sandbox == "1")
         except ValueError as exc:
             return self.error(400, str(exc))
         except OSError:
             return self.error(500, "Не удалось прочитать загрузку или сохранить отчёт.")
+        except Exception as exc:  # Unexpected analyzer failure must still answer the page.
+            self.log_error("analysis failed: %s", type(exc).__name__)
+            return self.error(500, "Внутренняя ошибка анализа.")
         finally:
             self.server.analysis_slot.release()
         self.reply(200, json.dumps(report, ensure_ascii=False).encode())

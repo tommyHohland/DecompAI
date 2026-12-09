@@ -267,8 +267,8 @@ class GhidraFailureTests(unittest.TestCase):
             self.assertEqual(r["ghidra"]["status"], "unavailable")
             self.assertNotIn("call_graph", r["ghidra"])
             self.assertEqual(r["stages"]["disassembly"], "completed")
-            self.assertEqual(r, json.loads((out / "report.json").read_text()))
-            self.assertIn("Эвристический рейтинг", (out / "findings.txt").read_text())
+            self.assertEqual(r, json.loads((out / "report.json").read_text(encoding="utf-8")))
+            self.assertIn("Эвристический рейтинг", (out / "findings.txt").read_text(encoding="utf-8"))
             self.assertEqual(r["heuristic"]["coverage"]["status"], "limited")
 
     def test_partial_checkpoint_is_bound_to_snapshot_hash(self):
@@ -314,7 +314,7 @@ class GhidraFailureTests(unittest.TestCase):
             code = "import subprocess,sys,time; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(120)']); print(p.pid,flush=True); time.sleep(120)"
             state, _ = ghidra.supervise([sys.executable, "-c", code], root, os.environ.copy(), log, timeout=1)
             self.assertEqual(state, "timeout")
-            pid = int(log.read_text().strip())
+            pid = int(log.read_text(encoding="utf-8").strip())
             try:
                 self.assertIn(psutil.Process(pid).status(), (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD))
             except psutil.NoSuchProcess:

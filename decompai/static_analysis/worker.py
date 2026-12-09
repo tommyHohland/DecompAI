@@ -110,9 +110,12 @@ def inspect(path, digest, checkpoint=None, trace=None):
                   warnings=[], limits=[], evidence=[], findings=[], stages={})
     data = path.read_bytes()
     result["pe"]["sections"] = []
-    inspect_properties(data, path, result)
-    extract_certificates(data, result)
-    verify_signature(path, result)
+    string_limits = []
+    strings = extract_strings(data, [], string_limits)
+    result["limits"].extend(string_limits)
+    pe = inspect_properties(data, path, result, strings)
+    extract_certificates(data, result, pe)
+    verify_signature(path, result, pe)
     external = path.with_name("external.yarc")
     if external.exists():
         try:
@@ -130,7 +133,7 @@ def inspect(path, digest, checkpoint=None, trace=None):
     if trace is not None:
         attach_trace(result, trace)
     try:
-        pe = parse_headers(data)
+        pe = parse_headers(data, pe)
         info = result["pe"]
         arch = "AMD64" if pe.FILE_HEADER.Machine == 0x8664 else "x86"
         kind = "DLL" if pe.FILE_HEADER.Characteristics & 0x2000 else "EXE"
@@ -174,10 +177,11 @@ def inspect(path, digest, checkpoint=None, trace=None):
     except (pefile.PEFormatError, ValueError, IndexError, OverflowError) as exc:
         result["warnings"].append(f"Таблица импортов: {exc}")
         result["stages"]["imports"] = "partial"
-    info["parser_warnings"] = pe.get_warnings()[:32]
-    string_limits = []
-    info["strings"] = extract_strings(data, info["sections"], string_limits)
-    result["limits"].extend(string_limits)
+    known_warnings = set(result["warnings"])
+    info["parser_warnings"] = [w for w in pe.get_warnings()[:32] if w not in known_warnings]
+    for row in strings:
+        row.update(locate(row["offset"], info["sections"]))
+    info["strings"] = strings
     result["stages"]["strings"] = "partial" if string_limits else "completed"
     code = CodeIndex(data, pe, info)
     info["import_calls"] = code.import_calls

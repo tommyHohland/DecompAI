@@ -61,6 +61,41 @@ def describe(report):
                       json.dumps(report["properties"], ensure_ascii=False, indent=2)])
     if report.get("signature_check"):
         lines.extend(["Проверка подписи", json.dumps(report["signature_check"], ensure_ascii=False, indent=2)])
+    sandbox = report.get("sandbox") or {}
+    if sandbox.get("run_id"):
+        anti = sandbox.get("anti_analysis") or {}
+        status = safe(sandbox.get("status", "unknown"))
+        if sandbox.get("execution_limit"):
+            limit = sandbox["execution_limit"]
+            status += " — остановлено по лимиту"
+            if limit.get("type"):
+                status += " " + safe(limit["type"])
+            if limit.get("api"):
+                status += ", последний API: " + safe(limit["api"])
+            status += "; результаты частичные"
+        elif sandbox.get("partial"):
+            status += " — результаты частичные"
+        elif sandbox.get("data_status") == "insufficient":
+            status += " — данных о выполнении нет"
+        lines.extend([
+            "", "Песочница Speakeasy",
+            "Статус: " + status,
+            "Время эмуляции: %.3f с" % float(sandbox.get("runtime_seconds") or 0),
+            "События: %s | API-вызовы: %s" % (
+                sandbox.get("event_count", 0), sandbox.get("api_calls", 0)),
+            "Анти-анализ: " + (
+                "недостаточно данных"
+                if anti.get("data_status") == "insufficient" else
+                "возможно (%s)" % safe(anti.get("confidence", "low"))
+                if anti.get("suspected") else "не обнаружено"),
+        ])
+        for item in anti.get("reasons") or []:
+            lines.append("  - " + safe(item.get("message", "")))
+        for warning in sandbox.get("warnings") or []:
+            lines.append("Предупреждение песочницы: " + safe(warning))
+        for error in sandbox.get("errors") or []:
+            message = (error.get("message") or error.get("type") or "") if isinstance(error, dict) else error
+            lines.append("Ошибка песочницы: " + safe(message))
     for field, title in (("heuristic", "Эвристический рейтинг"), ("ghidra", "Углублённый анализ Ghidra")):
         if field in report:
             lines.extend(["", title, json.dumps(report[field], ensure_ascii=False, indent=2)])

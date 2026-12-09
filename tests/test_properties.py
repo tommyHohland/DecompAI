@@ -32,7 +32,7 @@ class PropertyTests(unittest.TestCase):
         self.assertTrue(any(i["type"] == "url" and i["value"] == "https://wide.test/path" for i in items))
         self.assertTrue(any(i["type"] == "ip" and i["value"] == "192.0.2.1" for i in items))
         self.assertTrue(any(i["type"] == "path" for i in items))
-        self.assertIn("https://wide.test/path", (folder / "findings.txt").read_text())
+        self.assertIn("https://wide.test/path", (folder / "findings.txt").read_text(encoding="utf-8"))
         self.assertEqual(report["signature_check"]["status"], "not_applicable")
 
     def test_pe_properties_and_overlay(self):
@@ -43,6 +43,7 @@ class PropertyTests(unittest.TestCase):
         self.assertEqual(pe["machine"], 0x14c)
         self.assertIn("CUI", pe["subsystem"])
         self.assertGreater(pe["overlay"]["size"], 0)
+        self.assertFalse(pe["overlay"]["includes_certificate_table"])
         self.assertTrue(all(0 <= s["entropy"] <= 8 for s in pe["sections"]))
         self.assertTrue(any(i["name"] == "GetCurrentProcessId" for i in pe["imports"]))
         self.assertIn("timestamp_note", pe)
@@ -58,6 +59,7 @@ class PropertyTests(unittest.TestCase):
 class SignatureTests(unittest.TestCase):
     def test_signature_and_modified_file(self):
         import os
+        import shutil
         import subprocess
         import sys
         from datetime import datetime, timedelta, timezone
@@ -66,9 +68,13 @@ class SignatureTests(unittest.TestCase):
         from cryptography.hazmat.primitives import hashes, serialization
         from cryptography.hazmat.primitives.asymmetric import rsa
         from decompai.static_analysis.certificates import verify_signature
-        tool = Path(sys.executable).with_name("osslsigncode")
-        if not tool.exists():
-            self.skipTest("osslsigncode not installed in venv")
+        tool = shutil.which("osslsigncode")
+        if not tool:
+            name = "osslsigncode.exe" if os.name == "nt" else "osslsigncode"
+            candidate = Path(sys.executable).with_name(name)
+            tool = str(candidate) if candidate.is_file() else None
+        if not tool:
+            self.skipTest("osslsigncode not installed")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -84,7 +90,7 @@ class SignatureTests(unittest.TestCase):
             keyfile = root / "key.pem"
             keyfile.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
             signed = root / "signed.exe"
-            subprocess.run([str(tool), "sign", "-certs", str(ca), "-key", str(keyfile),
+            subprocess.run([tool, "sign", "-certs", str(ca), "-key", str(keyfile),
                             "-in", str(EXAMPLES / "empty.exe"), "-out", str(signed)],
                            check=True, capture_output=True)
             with patch.dict(os.environ, DECOMPAI_CA_FILE=str(ca)):

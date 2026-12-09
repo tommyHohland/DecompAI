@@ -50,7 +50,8 @@ def indicators(strings):
     return result
 
 
-def inspect_properties(data, path, report):
+def inspect_properties(data, path, report, strings=None):
+    """Describe arbitrary content and return the fast-load PE object when present."""
     details = dict(hashes={name: hashlib.new(name, data).hexdigest() for name in ("sha256", "sha1", "md5")},
                    size=len(data), content_type="Не определён", pe=None)
     report["properties"] = details
@@ -62,7 +63,7 @@ def inspect_properties(data, path, report):
                 text=True, errors="replace", timeout=2, check=True).stdout.strip()[:1000]
         except (OSError, subprocess.SubprocessError):
             report["warnings"].append("Определение типа содержимого утилитой file недоступно.")
-    details["strings"] = extract_strings(data, [], report["limits"])
+    details["strings"] = strings if strings is not None else extract_strings(data, [], report["limits"])
     details["indicators"] = indicators(details["strings"])
     details["indicator_scope"] = "Индикаторы извлечены из показанных строк. Совпадения требуют проверки контекста."
     if len(details["indicators"]) == 200:
@@ -70,10 +71,10 @@ def inspect_properties(data, path, report):
     report["stages"]["properties"] = "completed"
     try:
         pe = pefile.PE(data=data, fast_load=True)
-    except pefile.PEFormatError as exc:
+    except (pefile.PEFormatError, ValueError, IndexError, OverflowError) as exc:
         if data.startswith(b"MZ"):
             report["warnings"].append("Структура PE: " + str(exc))
-        return
+        return None
     info = dict(machine=pe.FILE_HEADER.Machine, architecture=pefile.MACHINE_TYPE.get(pe.FILE_HEADER.Machine, "unknown"),
                 subsystem=pefile.SUBSYSTEM_TYPE.get(pe.OPTIONAL_HEADER.Subsystem, "unknown"),
                 entry_rva=pe.OPTIONAL_HEADER.AddressOfEntryPoint, image_base=pe.OPTIONAL_HEADER.ImageBase,
@@ -122,10 +123,13 @@ def inspect_properties(data, path, report):
         report["warnings"].append("Экспорты/ресурсы PE: " + str(exc))
     end = max([pe.OPTIONAL_HEADER.SizeOfHeaders] + [
         s.PointerToRawData + s.SizeOfRawData for s in pe.sections if s.SizeOfRawData])
+    directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+    signed = len(directories) > 4 and bool(directories[4].VirtualAddress or directories[4].Size)
     info["overlay"] = dict(offset=end, size=max(0, len(data) - end),
-                           entropy=entropy(data[end:]), includes_certificate_table=True)
+                           entropy=entropy(data[end:]), includes_certificate_table=signed)
     expected = max([pe.OPTIONAL_HEADER.SizeOfHeaders] + [
         s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData) for s in pe.sections])
     if expected > pe.OPTIONAL_HEADER.SizeOfImage:
         report["warnings"].append("Диапазоны секций превышают SizeOfImage.")
     report["warnings"].extend(pe.get_warnings()[:32])
+    return pe

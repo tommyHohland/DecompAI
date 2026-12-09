@@ -21,6 +21,7 @@
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></symbol>
     <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V4H4v13h4"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.4 5.7M20 4v7h-7"/></symbol>
   </svg>
   <header class="topbar">
     <div class="bar-inner">
@@ -58,7 +59,7 @@
     <section id="report" class="summary" aria-label="Сводка проверки">
       <div class="gauge-card"><div id="gauge" class="gauge"><strong id="count">—</strong><span>находок</span></div></div>
       <div class="result-card">
-        <div class="result-strip"><span id="status" role="status"><i></i><span>Ожидание файла</span></span><span id="elapsed"></span></div>
+        <div class="result-strip"><span id="status" role="status"><i></i><span>Ожидание файла</span></span><div class="result-tools"><span id="elapsed"></span><button id="reanalyze" type="button" class="reanalyze" disabled title="Повторить анализ того же файла"><svg class="icon"><use href="#i-refresh"/></svg><span>Реанализ</span></button></div></div>
         <div class="result-body"><div class="file-meta"><div id="filename">Файл не выбран</div><div class="hash-line"><span>SHA-256</span><code id="digest">—</code><button id="copy" class="icon-button" aria-label="Скопировать SHA-256" title="Скопировать SHA-256" hidden><svg class="icon"><use href="#i-copy"/></svg></button></div></div>
           <div class="size"><small>Размер</small><span id="size">—</span></div></div>
       </div>
@@ -69,14 +70,23 @@
         <p id="heuristic-description">Оценка подозрительных признаков появится после проверки файла.</p>
         <p id="heuristic-coverage"></p>
       </div>
-      <div class="deep-action"><button id="deep-analyze" class="secondary" disabled><svg class="icon"><use href="#i-chip"/></svg>Углублённый анализ</button><small id="engine-status">Ghidra · проверяем доступность</small></div>
+      <div class="deep-action">
+        <label class="sandbox-option" id="sandbox-option" title="Запустить образец в эмуляторе Speakeasy вместе с Ghidra">
+          <input id="sandbox-optin" type="checkbox" disabled> <span>Песочница Speakeasy</span>
+        </label>
+        <button id="deep-analyze" class="secondary" disabled><svg class="icon"><use href="#i-chip"/></svg><span id="deep-label">Углублённый анализ</span></button>
+        <small id="engine-status">Ghidra · проверяем доступность</small>
+        <small id="sandbox-status">Speakeasy · проверяем готовность</small>
+      </div>
       <div id="heuristic-breakdown"></div>
     </section>
+    <p id="sandbox-note" class="sandbox-note" hidden>Speakeasy — эмулятор, а не граница безопасности. Не запускайте здесь недоверенные образцы; для рискованных файлов используйте одноразовую VM с изоляцией.</p>
     <nav class="tabs" aria-label="Разделы отчёта">
       <button class="tab active" data-panel="detection" aria-pressed="true"><svg class="icon"><use href="#i-shield"/></svg>Обнаружение</button>
       <button class="tab" data-panel="details" aria-pressed="false"><svg class="icon"><use href="#i-file"/></svg>Сведения о файле</button>
       <button class="tab" data-panel="evidence" aria-pressed="false"><svg class="icon"><use href="#i-layers"/></svg>Доказательства</button>
       <button class="tab" data-panel="ghidra-panel" aria-pressed="false"><svg class="icon"><use href="#i-chip"/></svg>Код Ghidra</button>
+      <button class="tab" data-panel="sandbox-panel" aria-pressed="false"><svg class="icon"><use href="#i-activity"/></svg>Песочница</button>
     </nav>
     <div id="detection">
       <div id="notice" class="notice"><svg class="icon"><use href="#i-shield"/></svg><span>Файл анализируется на этом компьютере без запуска программы.</span></div>
@@ -86,6 +96,7 @@
     <section id="details" hidden><h2 class="panel-title">Сведения о файле</h2><div id="detail-content"></div></section>
     <section id="evidence" hidden><h2 class="panel-title">Доказательства</h2><div id="evidence-content"></div></section>
     <section id="ghidra-panel" hidden><h2 class="panel-title">Углублённый статический анализ</h2><div id="ghidra-content"></div></section>
+    <section id="sandbox-panel" hidden><h2 class="panel-title">Песочница Speakeasy</h2><div id="sandbox-content"></div></section>
     <footer id="exports" hidden><span>Скачать отчёт</span><a id="json-export" download><svg class="icon"><use href="#i-download"/></svg>JSON</a><a id="txt-export" download><svg class="icon"><use href="#i-download"/></svg>TXT с ASM</a></footer>
     <div class="workspace-footer"><span>decomp[ai]</span><span>Локальный анализ. Без запуска файла.</span></div>
   </main>

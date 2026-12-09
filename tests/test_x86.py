@@ -1,9 +1,11 @@
 """Architecture regressions using a compiled benign x86 fixture and inert bytes."""
+import os
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import capstone
 
@@ -18,6 +20,9 @@ class X86Tests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        env = patch.dict(os.environ, {"DECOMPAI_DB_CONFIG": ""})
+        env.start()
+        self.addCleanup(env.stop)
         self.out = Path(temp.name)
 
     def test_compiled_pe32_through_public_pipeline(self):

@@ -7,4 +7,5 @@ psycopg[binary]==3.2.10
 cryptography==46.0.3
 
 # Install the decompai command from the current checkout.
+# Optional emulation sandbox (Python 3.10+): pip install -e ".[sandbox]"
 .
