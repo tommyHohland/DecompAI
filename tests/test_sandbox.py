@@ -143,6 +143,7 @@ class CliTests(unittest.TestCase):
     def test_limit_run_exits_non_zero(self):
         self.assertEqual(self._run_with_status("limit"), 2)
         self.assertEqual(self._run_with_status("timeout"), 2)
+        self.assertEqual(self._run_with_status("failed"), 2)
         self.assertEqual(self._run_with_status("completed"), 0)
 
 
@@ -271,6 +272,36 @@ class NormalizeTests(unittest.TestCase):
         self.assertIn("остановлена по лимиту", summary)
         self.assertIn("результаты частичные", summary)
 
+    def test_runtime_error_marks_run_failed_and_partial(self):
+        report = report_with(
+            {"event": "file_create", "path": "C:\\Temp\\a.txt",
+             "pos": {"pid": 10, "tid": 11}},
+            runtime=2.0, api_calls=1,
+        )
+        report["runs"][0]["error"] = {
+            "type": "invalid_instruction", "pc": "0x401000",
+            "message": "invalid instruction",
+        }
+        sandbox, events = normalize(report)
+        self.assertEqual(sandbox["status"], "failed")
+        self.assertTrue(sandbox["partial"])
+        self.assertEqual(sandbox["data_status"], "sufficient")
+        summary = build_summary(sandbox, events)
+        self.assertIn("Статус: failed", summary)
+        self.assertIn("результаты частичные", summary)
+
+    def test_eventless_invalid_instruction_is_failed_and_insufficient(self):
+        report = {"runs": [{
+            "api_call_count": 0,
+            "events": [],
+            "error": {"type": "invalid_instruction"},
+        }]}
+        sandbox, _ = normalize(report)
+        self.assertEqual(sandbox["status"], "failed")
+        self.assertTrue(sandbox["partial"])
+        self.assertEqual(sandbox["data_status"], "insufficient")
+        self.assertFalse(sandbox["anti_analysis"]["suspected"])
+
     def test_unavailable_run_is_insufficient_data(self):
         sandbox, events = normalize(
             {}, status="unavailable",
@@ -360,6 +391,7 @@ class NormalizeTests(unittest.TestCase):
         )
         report["errors"] = [{"type": "unsupported_api", "message": "Unsupported API"}]
         sandbox, _ = normalize(report)
+        self.assertEqual(sandbox["status"], "completed")
         anti = sandbox["anti_analysis"]
         self.assertFalse(anti["suspected"])
         self.assertEqual(anti["confidence"], "none")
@@ -371,8 +403,48 @@ class NormalizeTests(unittest.TestCase):
         sandbox, events = normalize(report, SandboxOptions(events=2))
         self.assertTrue(sandbox["events_truncated"])
         self.assertEqual(len(events), 2)
+        self.assertEqual(sandbox["event_count"], 5)
+        self.assertEqual(sandbox["saved_event_count"], 2)
         trace = build_trace(HASH, events, "run")
         self.assertLessEqual(len(trace["events"]), 128)
+
+    def test_event_limit_keeps_full_journal_metrics(self):
+        report = report_with(
+            api_event("kernel32.CreateFileW", return_value="0x0"),
+            {"event": "file_create", "path": "C:\\Temp\\a.txt",
+             "pos": {"pid": 10, "tid": 11}},
+            api_calls=2,
+        )
+        sandbox, events = normalize(report, SandboxOptions(events=1))
+        self.assertEqual(len(events), 1)
+        self.assertTrue(sandbox["events_truncated"])
+        self.assertEqual(sandbox["event_count"], 2)
+        self.assertEqual(sandbox["counts"]["file"], 1)
+        self.assertEqual(sandbox["interaction_count"], 1)
+        self.assertEqual(sandbox["anti_analysis"]["metrics"]["interactions"], 1)
+        self.assertFalse(sandbox["anti_analysis"]["suspected"])
+
+    def test_event_limit_keeps_dropped_api_evidence(self):
+        report = report_with(
+            api_event("kernel32.CreateFileW", return_value="0x0"),
+            api_event("kernel32.IsDebuggerPresent"),
+            api_calls=2,
+        )
+        sandbox, _ = normalize(report, SandboxOptions(events=1))
+        self.assertIn("kernel32.isdebuggerpresent",
+                      sandbox["anti_analysis"]["metrics"]["probing_apis"])
+
+    def test_api_call_counters_sum_reported_calls(self):
+        report = report_with(
+            api_event("kernel32.GetKeyState", calls=20),
+            api_event("kernel32.GetKeyState"),
+            api_event("kernel32.CreateFileW", calls=2),
+            api_calls=23,
+        )
+        sandbox, events = normalize(report)
+        summary = build_summary(sandbox, events)
+        self.assertIn("kernel32.GetKeyState — 21", summary)
+        self.assertIn("kernel32.CreateFileW — 2", summary)
 
     def test_trace_is_accepted_by_static_analyzer(self):
         report = report_with(
@@ -427,6 +499,44 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(item["instruction_va"], 0x500000)
         self.assertNotIn("module_base", item)
         self.assertNotIn("module_sha256", item)
+
+    def test_trace_binds_modules_per_run_and_pid(self):
+        report = {
+            "report_version": "7.1.0",
+            "sha256": HASH,
+            "image_base": 0x400000,
+            "path": "C:\\Temp\\sample.exe",
+            "processes": [
+                {"pid": 100, "path": "C:\\Temp\\sample.exe", "runs": [0]},
+                {"pid": 200, "path": "C:\\Temp\\child.exe", "runs": [1]},
+            ],
+            "runs": [
+                {
+                    "pid": 100,
+                    "events": [{"event": "file_create", "path": "C:\\Temp\\a.txt",
+                                "pos": {"pid": 100, "tid": 1, "pc": "0x401000"}}],
+                    "memory": {"modules": [{
+                        "name": "sample.exe", "path": "C:\\Temp\\sample.exe",
+                        "base": "0x400000", "size": 0x2000,
+                    }]},
+                },
+                {
+                    "pid": 200,
+                    "events": [{"event": "file_create", "path": "C:\\Temp\\b.txt",
+                                "pos": {"pid": 200, "tid": 2, "pc": "0x401000"}}],
+                    "memory": {"modules": [{
+                        "name": "child.exe", "path": "C:\\Temp\\child.exe",
+                        "base": "0x400000", "size": 0x2000,
+                    }]},
+                },
+            ],
+        }
+        _, events = normalize(report)
+        trace = build_trace(HASH, events, "run", report=report)
+        self.assertEqual(trace["events"][0]["module_base"], 0x400000)
+        self.assertEqual(trace["events"][0]["module_sha256"], HASH)
+        self.assertEqual(trace["events"][1]["module_base"], 0x400000)
+        self.assertNotIn("module_sha256", trace["events"][1])
 
 
 class DroppedFileTests(unittest.TestCase):

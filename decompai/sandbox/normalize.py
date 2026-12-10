@@ -83,6 +83,11 @@ LIMIT_MARKERS = (
     "timeout", "per_run_time_limit", "total_time_limit", "api_call_limit",
     "api_loop_limit", "instruction_limit", "memory_limit",
 )
+NON_FATAL_RUN_ERRORS = {"child_process_skipped"}
+EVENT_COUNT_KEYS = (
+    "api", "file", "registry", "process", "thread", "memory",
+    "module", "network", "exception", "error",
+)
 
 
 def _text(value: Any, limit: int = 512) -> str:
@@ -178,6 +183,22 @@ def _details(ev: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:
     return details
 
 
+def _event_subject(raw_type: str, ev: Dict[str, Any]) -> str:
+    if raw_type == "api":
+        return _text(ev.get("api_name"), 256)
+    if raw_type == "net_dns":
+        return _text(ev.get("query"), 256)
+    if raw_type in ("net_traffic", "net_http"):
+        server = _text(ev.get("server"), 200)
+        port = as_int(ev.get("port"))
+        return server + (":" + str(port) if port is not None else "")
+    if raw_type == "exception":
+        return _text(ev.get("exception_code"), 64)
+    if raw_type == "module_load":
+        return _text(ev.get("name") or ev.get("path"), 256)
+    return _text(ev.get("path"), 256)
+
+
 def normalize_event(run_index: int, ev: Dict[str, Any], seq: int,
                     data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(ev, dict):
@@ -189,21 +210,7 @@ def normalize_event(run_index: int, ev: Dict[str, Any], seq: int,
     if kind is None:
         return None
     event_type, action = kind
-    subject = ""
-    if raw_type == "api":
-        subject = _text(ev.get("api_name"), 256)
-    elif raw_type in ("net_dns",):
-        subject = _text(ev.get("query"), 256)
-    elif raw_type in ("net_traffic", "net_http"):
-        server = _text(ev.get("server"), 200)
-        port = as_int(ev.get("port"))
-        subject = server + (":" + str(port) if port is not None else "")
-    elif raw_type == "exception":
-        subject = _text(ev.get("exception_code"), 64)
-    elif raw_type == "module_load":
-        subject = _text(ev.get("name") or ev.get("path"), 256)
-    else:
-        subject = _text(ev.get("path"), 256)
+    subject = _event_subject(raw_type, ev)
     result = {
         "seq": seq,
         "run": run_index,
@@ -285,6 +292,21 @@ def _execution_limit(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _interruption_error(report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the first run error that stopped emulation before it completed."""
+    for run in report.get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        error = run.get("error")
+        if not isinstance(error, dict):
+            continue
+        kind = str(error.get("type") or "").strip().lower()
+        if not kind or kind in LIMIT_ERROR_TYPES or kind in NON_FATAL_RUN_ERRORS:
+            continue
+        return error
+    return None
+
+
 def _execution_started(report: Dict[str, Any]) -> bool:
     """Whether Speakeasy produced evidence that the program actually ran."""
     for run in report.get("runs") or []:
@@ -318,35 +340,28 @@ def _runtime(report: Dict[str, Any], fallback: float) -> float:
     return float(fallback)
 
 
-def _counts(events: List[Dict[str, Any]]) -> Dict[str, int]:
-    counts = Counter(ev["type"] for ev in events)
-    return {key: counts.get(key, 0) for key in (
-        "api", "file", "registry", "process", "thread", "memory",
-        "module", "network", "exception", "error",
-    )}
-
-
 def _interaction_count(counts: Dict[str, int]) -> int:
     return sum(counts.get(key, 0) for key in ("file", "registry", "process", "network"))
 
 
-def _matching_apis(events: List[Dict[str, Any]], needles: Tuple[str, ...]) -> List[str]:
+def _matching_apis(names: Iterable[str], needles: Tuple[str, ...]) -> List[str]:
     found = set()
-    for ev in events:
-        if ev.get("type") != "api":
-            continue
-        name = str(ev.get("subject") or "").lower()
-        if any(needle in name for needle in needles):
-            found.add(name)
+    for name in names:
+        text = str(name or "").lower()
+        if any(needle in text for needle in needles):
+            found.add(text)
     return sorted(found)
 
 
 def anti_analysis(report: Dict[str, Any], events: List[Dict[str, Any]],
                   counts: Dict[str, int], api_calls: int, runtime: float,
-                  started: bool = True) -> Dict[str, Any]:
+                  started: bool = True,
+                  api_names: Optional[Iterable[str]] = None) -> Dict[str, Any]:
     interactions = _interaction_count(counts)
-    timing = _matching_apis(events, TIMING_APIS)
-    probing = _matching_apis(events, PROBING_APIS)
+    if api_names is None:
+        api_names = [ev.get("subject") for ev in events if ev.get("type") == "api"]
+    timing = _matching_apis(api_names, TIMING_APIS)
+    probing = _matching_apis(api_names, PROBING_APIS)
     error_text = _error_text(report)
     unsupported = any(marker in error_text for marker in UNSUPPORTED_MARKERS)
     limit_hit = any(marker in error_text for marker in LIMIT_MARKERS)
@@ -472,9 +487,21 @@ def _unique(events: List[Dict[str, Any]], types: Tuple[str, ...],
     return values
 
 
+def _event_calls(event: Dict[str, Any]) -> int:
+    details = event.get("details")
+    calls = as_int(details.get("calls")) if isinstance(details, dict) else None
+    return calls if calls is not None and calls > 0 else 1
+
+
 def _top_apis(events: List[Dict[str, Any]], limit: int = 8) -> List[Tuple[str, int]]:
-    counts = Counter(ev.get("subject", "") for ev in events if ev.get("type") == "api")
-    return [(name, count) for name, count in counts.most_common(limit) if name]
+    counts: Counter = Counter()
+    for event in events:
+        if event.get("type") != "api":
+            continue
+        name = event.get("subject", "")
+        if name:
+            counts[name] += _event_calls(event)
+    return counts.most_common(limit)
 
 
 def build_summary(sandbox: Dict[str, Any], events: List[Dict[str, Any]]) -> str:
@@ -579,46 +606,105 @@ def _trace_modules(report: Dict[str, Any], sha256: str) -> List[Dict[str, Any]]:
     image_base = as_int(report.get("image_base"))
     sample_path = _text(report.get("path"), 512).replace("/", "\\").lower()
     sample_name = sample_path.rsplit("\\", 1)[-1] if sample_path else ""
-    for run in report.get("runs") or []:
+    original_pids = set()
+    report_pid = as_int(report.get("pid"))
+    if report_pid is not None:
+        original_pids.add(report_pid)
+    for process in report.get("processes") or []:
+        if not isinstance(process, dict):
+            continue
+        pid = as_int(process.get("pid"))
+        path = _text(process.get("path"), 512).replace("/", "\\").lower()
+        runs = process.get("runs")
+        if pid is not None and (
+                (bool(sample_path) and path == sample_path)
+                or (isinstance(runs, list) and 0 in runs)):
+            original_pids.add(pid)
+    for run_index, run in enumerate(report.get("runs") or []):
         if not isinstance(run, dict):
             continue
+        run_pid = as_int(run.get("pid"))
+        original_run = not original_pids or run_pid is None or run_pid in original_pids
+        found_image_base = False
         memory = run.get("memory")
-        if not isinstance(memory, dict):
-            continue
-        for module in memory.get("modules") or []:
-            if not isinstance(module, dict):
-                continue
-            base = as_int(module.get("base"))
-            size = as_int(module.get("size"), 0) or 0
-            if base is None or base < 0 or size < 0:
-                continue
-            name = _text(module.get("name"), 256)
-            path = _text(module.get("path"), 512)
-            is_sample = (
-                (image_base is not None and base == image_base)
-                or (bool(sample_name) and name.lower() == sample_name)
-                or (bool(sample_path) and path.replace("/", "\\").lower() == sample_path)
-            )
+        if isinstance(memory, dict):
+            for module in memory.get("modules") or []:
+                if not isinstance(module, dict):
+                    continue
+                base = as_int(module.get("base"))
+                size = as_int(module.get("size"), 0) or 0
+                if base is None or base < 0 or size < 0:
+                    continue
+                if base == image_base:
+                    found_image_base = True
+                name = _text(module.get("name"), 256)
+                path = _text(module.get("path"), 512)
+                is_sample = original_run and (
+                    (image_base is not None and base == image_base)
+                    or (bool(sample_name) and name.lower() == sample_name)
+                    or (bool(sample_path) and path.replace("/", "\\").lower() == sample_path)
+                )
+                modules.append({
+                    "run": run_index,
+                    "pid": run_pid,
+                    "base": base,
+                    "size": size,
+                    "sha256": sample_sha if is_sample else "",
+                })
+        if original_run and image_base is not None and image_base >= 0 and not found_image_base:
             modules.append({
-                "base": base,
-                "size": size,
-                "sha256": sample_sha if is_sample else "",
+                "run": run_index,
+                "pid": run_pid,
+                "base": image_base,
+                "size": 0,
+                "sha256": sample_sha,
             })
-    if image_base is not None and image_base >= 0 \
-            and not any(module["base"] == image_base for module in modules):
-        modules.append({"base": image_base, "size": 0, "sha256": sample_sha})
+    if image_base is not None and image_base >= 0 and not modules:
+        modules.append({
+            "run": None,
+            "pid": None,
+            "base": image_base,
+            "size": 0,
+            "sha256": sample_sha,
+        })
     return modules
 
 
-def _module_for_pc(modules: List[Dict[str, Any]], pc: int) -> Optional[Dict[str, Any]]:
+def _module_for_pc(modules: List[Dict[str, Any]], pc: int,
+                   run: Optional[int] = None,
+                   pid: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    matches = []
     for module in modules:
         size = module["size"]
         if size > 0:
             if module["base"] <= pc < module["base"] + size:
-                return module
+                matches.append(module)
         elif pc == module["base"]:
-            return module
-    return None
+            matches.append(module)
+    if not matches:
+        return None
+    if run is not None:
+        in_run = [module for module in matches if module.get("run") == run]
+        if not in_run:
+            return None
+        if pid is not None:
+            same_pid = [module for module in in_run if module.get("pid") == pid]
+            if same_pid:
+                return same_pid[0]
+            unknown_pid = [module for module in in_run if module.get("pid") is None]
+            if unknown_pid:
+                return unknown_pid[0]
+            return None
+        return in_run[0]
+    if pid is not None:
+        same_pid = [module for module in matches if module.get("pid") == pid]
+        if same_pid:
+            return same_pid[0]
+        unknown_pid = [module for module in matches if module.get("pid") is None]
+        if unknown_pid:
+            return unknown_pid[0]
+        return None
+    return matches[0]
 
 
 def build_trace(sha256: str, events: List[Dict[str, Any]], run_id: str,
@@ -659,7 +745,8 @@ def build_trace(sha256: str, events: List[Dict[str, Any]], run_id: str,
             number = as_int(pc)
             if number is not None and 0 <= number < 2 ** 64:
                 item["instruction_va"] = number
-                module = _module_for_pc(modules, number)
+                module = _module_for_pc(modules, number, ev.get("run"),
+                                        as_int(ev.get("pid")))
                 if module is not None:
                     item["module_base"] = module["base"]
                     if module["sha256"]:
@@ -761,38 +848,60 @@ def normalize_report(report: Dict[str, Any], options: SandboxOptions, *,
     report = report if isinstance(report, dict) else {}
     data = report.get("data") if isinstance(report.get("data"), dict) else {}
     events: List[Dict[str, Any]] = []
+    counts = {key: 0 for key in EVENT_COUNT_KEYS}
+    api_names = set()
     truncated = False
     seq = 0
-    for run_index, raw in _run_events(report):
+    saved_event_count = 0
+
+    def keep(event: Dict[str, Any]) -> None:
+        nonlocal seq, truncated, saved_event_count
         seq += 1
-        if len(events) >= options.events:
-            truncated = True
-            break
-        event = normalize_event(run_index, raw, seq, data)
-        if event is not None:
+        event["seq"] = seq
+        counts[event["type"]] = counts.get(event["type"], 0) + 1
+        if event["type"] == "api" and event.get("subject"):
+            api_names.add(str(event["subject"]))
+        if saved_event_count < options.events:
             events.append(event)
-    for item in _errors(report, errors):
-        if len(events) >= options.events:
+            saved_event_count += 1
+        else:
             truncated = True
-            break
+
+    def count_unsaved(raw: Dict[str, Any]) -> None:
+        nonlocal seq, truncated
+        raw_type = raw.get("event")
+        kind = EVENT_TYPES.get(raw_type) if isinstance(raw_type, str) else None
+        if kind is None:
+            return
+        event_type = kind[0]
         seq += 1
-        event = {
-            "seq": seq,
+        truncated = True
+        counts[event_type] = counts.get(event_type, 0) + 1
+        if event_type == "api":
+            subject = _event_subject(raw_type, raw)
+            if subject:
+                api_names.add(subject)
+
+    for run_index, raw in _run_events(report):
+        if saved_event_count >= options.events:
+            count_unsaved(raw)
+            continue
+        event = normalize_event(run_index, raw, seq + 1, data)
+        if event is not None:
+            keep(event)
+    for item in _errors(report, errors):
+        keep({
+            "seq": seq + 1,
             "run": -1,
             "type": "error",
             "action": "emulator",
             "subject": item.get("api_name") or item.get("type") or "error",
             "details": item,
-        }
-        events.append(event)
+        })
     dropped = _dropped_files(report, dropped_manifest)
     for item in dropped:
-        if len(events) >= options.events:
-            truncated = True
-            break
-        seq += 1
-        events.append({
-            "seq": seq,
+        keep({
+            "seq": seq + 1,
             "run": -1,
             "type": "file",
             "action": "drop",
@@ -805,17 +914,21 @@ def normalize_report(report: Dict[str, Any], options: SandboxOptions, *,
             },
         })
     annotate_events(events)
-    counts = _counts(events)
     api_calls = _api_calls(report)
     if not api_calls:
         api_calls = counts.get("api", 0)
     runtime = _runtime(report, wall_time)
     started = _execution_started(report)
     limit = _execution_limit(report)
-    if limit is not None and status in ("completed", "failed"):
+    interruption = _interruption_error(report)
+    if limit is not None and status in ("completed", "failed", "partial"):
         status = "limit"
-    partial = status in ("limit", "timeout", "memory_limit", "partial")
-    anti = anti_analysis(report, events, counts, api_calls, runtime, started=started)
+    elif interruption is not None and status in ("completed", "partial"):
+        status = "failed"
+    partial = status in ("limit", "timeout", "memory_limit", "partial") \
+        or interruption is not None
+    anti = anti_analysis(report, events, counts, api_calls, runtime,
+                         started=started, api_names=api_names)
     if status != "completed":
         anti["caveats"].append(
             "Эмуляция завершилась со статусом %s; выводы об анти-анализе ограничены." % status
@@ -874,7 +987,8 @@ def normalize_report(report: Dict[str, Any], options: SandboxOptions, *,
         "runtime_seconds": round(runtime, 3),
         "wall_time_seconds": round(wall_time, 3),
         "api_calls": api_calls,
-        "event_count": len(events),
+        "event_count": seq,
+        "saved_event_count": saved_event_count,
         "events_truncated": truncated,
         "interaction_count": _interaction_count(counts),
         "counts": counts,

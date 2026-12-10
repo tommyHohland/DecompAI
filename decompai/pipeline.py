@@ -57,7 +57,7 @@ def _run_emulation(sample, out, report):
     sandbox["requested"] = True
     status = sandbox.get("status")
     errors = [item for item in sandbox.get("errors") or [] if isinstance(item, dict)]
-    detail = errors[0].get("message") if errors else ""
+    detail = (errors[0].get("message") or errors[0].get("type")) if errors else ""
     limit = sandbox.get("execution_limit") or {}
     if status == "limit":
         reason = "Песочница Speakeasy остановлена по лимиту"

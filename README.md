@@ -63,7 +63,7 @@ python3.12 -m venv .venv
 
 Стартовые лимиты: 512 МиБ RSS, 30 секунд эмуляции, 5000 API-вызовов, 5000 событий. Их можно изменить через `--memory-mb`, `--timeout`, `--api-calls`, `--events`. Профиль `--deep` дополнительно собирает память, покрытие и динамический код и работает медленнее.
 
-Остановка по лимиту Speakeasy записывается как `status: limit` с полем `execution_limit` и `partial: true`; CLI сообщает об этом и возвращает код 2. Если эмулятор недоступен или программа не начала выполняться, отчёт получает `data_status: insufficient` и показывает «Недостаточно данных» вместо предупреждения об анти-анализе. Описания действий учитывают `return_value` API: например, `CreateProcessW` с нулём отображается как «Не удалось запустить процесс». В `trace.json` к `instruction_va` добавляются `module_base` и `module_sha256`, когда модуль инструкции известен.
+Остановка по лимиту Speakeasy записывается как `status: limit` с полем `execution_limit` и `partial: true`; CLI сообщает об этом и возвращает код 2. Ошибка эмуляции, прервавшая запуск (например, `invalid_instruction`), получает `status: failed` и `partial: true`, поэтому CLI также возвращает код 2. Если эмулятор недоступен или программа не начала выполняться, отчёт получает `data_status: insufficient` и показывает «Недостаточно данных» вместо предупреждения об анти-анализе. Лимит `--events` ограничивает только сохраняемый список `events.jsonl`; счётчики и анти-анализ считаются по полному журналу. Описания действий учитывают `return_value` API: например, `CreateProcessW` с нулём отображается как «Не удалось запустить процесс». В `trace.json` к `instruction_va` добавляются `module_base` и `module_sha256`, когда модуль инструкции известен; привязка учитывает конкретный запуск и PID, поэтому дочерний процесс не наследует SHA-256 исходного EXE по совпадающему адресу.
 
 Изоляция процесса:
 
@@ -82,7 +82,7 @@ raw/                сырой отчёт Speakeasy (gzip), worker.json, лог�
 dropped/            безопасно переименованные упавшие файлы и manifest.json
 ```
 
-Каждая строка `events.jsonl` остаётся машинно-читаемой: к полям `seq`, `type`, `action`, `subject` и `details` добавляются `description` (русская фраза до 240 символов) и `notable`. Например, вызов `kernel32.CreateDirectoryA` получает описание «Создал папку: …», а `WriteFile` по известному handle — «Записал N байт в файл: …». В UI по умолчанию показаны значимые действия, повторяющиеся вызовы свёрнуты (`GetKeyState × 1672`), а блок «Ключевые действия» даёт короткую хронологию. Старые отчёты без новых полей открываются с резервным описанием.
+Каждая строка `events.jsonl` остаётся машинно-читаемой: к полям `seq`, `type`, `action`, `subject` и `details` добавляются `description` (русская фраза до 240 символов) и `notable`. Например, вызов `kernel32.CreateDirectoryA` получает описание «Создал папку: …», а `WriteFile` по известному handle — «Записал N байт в файл: …». В UI по умолчанию показаны значимые действия, повторяющиеся вызовы свёрнуты по `details.calls` (`GetKeyState × 1672`), а блок «Ключевые действия» даёт короткую хронологию. Старые отчёты без новых полей открываются с резервным описанием.
 
 `trace.json` можно передать статическому анализу:
 
@@ -340,7 +340,7 @@ YARA-находки получают русские пояснения в JSON, 
 
 ```bash
 DECOMPAI_DB_CONFIG='' .venv/bin/python -m unittest discover -s tests -q
-node --test tests/test_call_graph.js tests/test_function_code.js tests/test_reanalysis.js
+node --test tests/test_call_graph.js tests/test_function_code.js tests/test_reanalysis.js tests/test_sandbox_ui.js
 DECOMPAI_TEST_GHIDRA=1 .venv/bin/python -m unittest discover -s tests -p test_heuristics.py -v
 ```
 

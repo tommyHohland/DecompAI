@@ -577,12 +577,24 @@ function sandboxKeyActions(events) {
   return order.slice(0, 12).map(action => selected.get(action));
 }
 
+function sandboxEventCalls(event) {
+  const calls = event && event.details ? event.details.calls : null;
+  const value = typeof calls === "number" ? calls : Number(calls);
+  return Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+function sandboxGroupCalls(events) {
+  return events.reduce((total, event) => total + sandboxEventCalls(event), 0);
+}
+
 function renderSandboxEvents(events, slot) {
   slot.replaceChildren();
   if (!events.length) return slot.append(empty("Событий в журнале нет."));
   const counters = new Map();
   for (const event of events) {
-    if (event.type === "api") counters.set(event.subject, (counters.get(event.subject) || 0) + 1);
+    if (event.type === "api") {
+      counters.set(event.subject, (counters.get(event.subject) || 0) + sandboxEventCalls(event));
+    }
   }
   const top = [...counters.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
   if (top.length) detailList(slot, "Частые API", top.map(([name, count]) => name + " · " + count));
@@ -665,7 +677,8 @@ function renderSandboxEvents(events, slot) {
       const event = group.first;
       const description = element("td", undefined, "event-description");
       description.append(element("span", sandboxDescription(event)));
-      if (group.events.length > 1) description.append(element("span", "× " + group.events.length, "event-repeat"));
+      const repeats = sandboxGroupCalls(group.events);
+      if (repeats > 1) description.append(element("span", "× " + repeats, "event-repeat"));
       const category = sandboxCategory(event);
       const categoryCell = element("td");
       categoryCell.append(element("span", category, "event-category cat-" + (event.type || "other")));
