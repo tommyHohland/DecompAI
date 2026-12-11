@@ -1,5 +1,6 @@
 """Bounded, read-only x86/x64 disassembly and evidence localization."""
 import struct
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from typing import Optional
@@ -11,11 +12,63 @@ from .pe import mapped_section, mapped_size
 
 MAX_INSTRUCTIONS = 4096
 MAX_SITES = 8
+MAX_TLS_CALLBACKS = 128
 CONTEXT = 2
 
 
+def tls_callbacks(pe, data, sections, gaps):
+    """Read bounded x86/x64 TLS callback VAs without loading the image."""
+    header = pe.OPTIONAL_HEADER
+    directories = header.DATA_DIRECTORY
+    if len(directories) <= 9:
+        return []
+    table = directories[9]
+    if not (table.VirtualAddress or table.Size):
+        return []
+    pointer_size = 4 if header.Magic == 0x10b else 8
+    directory_size = 24 if pointer_size == 4 else 40
+    unpack_pointer = "<I" if pointer_size == 4 else "<Q"
+
+    def offset(rva, size):
+        if 0 <= rva and rva + size <= min(header.SizeOfHeaders, len(data)):
+            return rva
+        sec = mapped_section(rva, sections, size)
+        if sec is not None:
+            pos = sec["offset"] + rva - sec["rva"]
+            if 0 <= pos <= len(data) - size:
+                return pos
+        return None
+
+    start = offset(table.VirtualAddress, directory_size)
+    if not table.VirtualAddress or table.Size < directory_size or start is None:
+        gaps["invalid_metadata"] += 1
+        return []
+    callbacks, = struct.unpack_from(unpack_pointer, data, start + 3 * pointer_size)
+    if callbacks == 0:
+        return []
+    roots = []
+    for index in range(MAX_TLS_CALLBACKS + 1):
+        pos = offset(callbacks - header.ImageBase + index * pointer_size, pointer_size)
+        if pos is None:
+            gaps["invalid_metadata"] += 1
+            break
+        address, = struct.unpack_from(unpack_pointer, data, pos)
+        if address == 0:
+            break
+        if index == MAX_TLS_CALLBACKS:
+            gaps["tls_callback_limit"] += 1
+            break
+        rva = address - header.ImageBase
+        sec = mapped_section(rva, sections)
+        if sec is None or "X" not in sec["rights"]:
+            gaps["invalid_metadata"] += 1
+        else:
+            roots.append(rva)
+    return roots
+
+
 def function_bounds(pe, data, sections, gaps):
-    """Read x64 runtime function records and executable (non-forwarded) exports."""
+    """Read runtime functions, executable exports and TLS entry points."""
     directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
     roots = set()
     ends = set()
@@ -61,6 +114,7 @@ def function_bounds(pe, data, sections, gaps):
                     sec = mapped_section(target, sections)
                     if sec and "X" in sec["rights"]:
                         roots.add(target)
+    roots.update(tls_callbacks(pe, data, sections, gaps))
     return sorted(roots), ends
 
 
@@ -175,13 +229,16 @@ class CodeIndex:
             self.instructions.pop(rva)
         if ambiguous:
             self.gaps["overlap"] = len(ambiguous)
+        self.instruction_rvas = sorted(self.instructions)
         self._index_sites(leaders, info["imports"])
+        self.reference_rvas = sorted(self.references)
 
     def _index_sites(self, leaders, imports):
         iat = {imp["iat_rva"]: imp for imp in imports if imp["offset"] is not None}
         previous_end = None
         block = []
-        for rva, ins in sorted(self.instructions.items()):
+        for rva in self.instruction_rvas:
+            ins = self.instructions[rva]
             if rva in leaders or rva != previous_end:
                 block = []
             self.blocks[rva] = (block, len(block))
@@ -213,12 +270,26 @@ class CodeIndex:
         start, length = ev["rva"], ev["length"]
         if start is None or not mapped_section(start, self.sections, length):
             return [], "Совпадение выходит за отображённые байты секции."
-        owners = {self.owners.get(b) for b in range(start, start + length)}
+        end = start + length
+        first = max(0, bisect_right(self.instruction_rvas, start) - 1)
+        last = bisect_left(self.instruction_rvas, end)
+        owners = []
+        covered = start
+        for rva in self.instruction_rvas[first:last]:
+            ins_end = rva + self.instructions[rva].size
+            if ins_end <= start:
+                continue
+            if rva > covered:
+                break
+            owners.append(rva)
+            covered = ins_end
         sites = []
-        if owners and all(rva in self.instructions for rva in owners):
-            for rva in sorted(owners):
+        if covered >= end:
+            for rva in owners:
                 sites.append(self.site(rva, "signature", "Байты сигнатуры пересекают эту инструкцию."))
-        for addr in range(start, start + length):
+        first = bisect_left(self.reference_rvas, start)
+        last = bisect_left(self.reference_rvas, end)
+        for addr in self.reference_rvas[first:last]:
             for rva in self.references.get(addr, ()):
                 sites.append(self.site(rva, "data_reference",
                                        f"Операнд указывает на байты совпадения по RVA 0x{addr:x}."))
@@ -241,6 +312,8 @@ class CodeIndex:
         """Attach bounded contexts to evidence without multiplying classifier inputs."""
         import_counts = Counter(c["iat_rva"] for c in self.import_calls)
         for ev in report["evidence"]:
+            if ev["source"] == "static.context":
+                continue
             sites = []
             if ev["source"] == "yara" and ev["type"] == "data":
                 sites, reason = self.signature_sites(ev)

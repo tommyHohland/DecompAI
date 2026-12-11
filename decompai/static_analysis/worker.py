@@ -11,6 +11,7 @@ from .disasm import CodeIndex, MAX_INSTRUCTIONS, MAX_SITES
 from .pe import InputError, extract_strings, locate, mapped_section, parse_headers, read_imports, sections_of
 from ..correlation.trace import attach_trace
 from .certificates import extract_certificates, verify_signature
+from .context_checks import inspect_strings
 from .properties import inspect_properties
 from .yara_descriptions import describe_rule
 
@@ -113,7 +114,11 @@ def inspect(path, digest, checkpoint=None, trace=None):
     string_limits = []
     strings = extract_strings(data, [], string_limits)
     result["limits"].extend(string_limits)
+    result["stages"]["strings"] = "partial" if string_limits else "completed"
+    if string_limits:
+        result["warnings"].append("Проверка строк ограничена лимитами; часть содержимого не проверена.")
     pe = inspect_properties(data, path, result, strings)
+    inspect_strings(result, strings, complete=not string_limits)
     extract_certificates(data, result, pe)
     verify_signature(path, result, pe)
     external = path.with_name("external.yarc")
@@ -179,10 +184,9 @@ def inspect(path, digest, checkpoint=None, trace=None):
         result["stages"]["imports"] = "partial"
     known_warnings = set(result["warnings"])
     info["parser_warnings"] = [w for w in pe.get_warnings()[:32] if w not in known_warnings]
-    for row in strings:
+    for row in result["properties"]["strings"]:
         row.update(locate(row["offset"], info["sections"]))
-    info["strings"] = strings
-    result["stages"]["strings"] = "partial" if string_limits else "completed"
+    info["strings"] = result["properties"]["strings"]
     code = CodeIndex(data, pe, info)
     info["import_calls"] = code.import_calls
     info["disassembly"] = dict(instruction_count=len(code.instructions), max_instructions=MAX_INSTRUCTIONS,
@@ -193,8 +197,9 @@ def inspect(path, digest, checkpoint=None, trace=None):
         "overlap": "Исключены неоднозначные границы инструкций",
         "unmapped": "Цели обхода вне отображённых исполняемых байтов",
         "undecodable": "Декодирование остановлено на неполных или неизвестных инструкциях",
-        "invalid_metadata": "Повреждённые записи таблиц функций",
+        "invalid_metadata": "Повреждённые записи таблиц функций или TLS",
         "function_table_limit": "Таблица функций обработана частично",
+        "tls_callback_limit": "Предел обхода TLS-callbacks достигнут",
     }
     for key, count in sorted(code.gaps.items()):
         result["limits"].append(f"{gap_messages[key]} ({count}).")

@@ -7,6 +7,7 @@ import pefile
 MAX_IMPORTS = 2048
 MAX_STRINGS = 400
 MAX_STRING_BYTES = 256
+MAX_ANALYSIS_STRING_BYTES = 64 * 1024
 
 
 class InputError(ValueError):
@@ -110,19 +111,32 @@ def locate(offset, sections):
 
 
 def extract_strings(data, sections, limits):
+    """Extract bounded analysis text; report previews are shortened separately."""
     result = []
     for label, pattern in (("ASCII", rb"[ -~]{5,}"), ("UTF-16LE", rb"(?:[ -~]\x00){5,}")):
         count = 0
         for m in re.finditer(pattern, data):
             if count == MAX_STRINGS // 2:
-                limits.append(f"{label}: показаны первые {count} строк.")
+                limits.append(f"{label}: проверены первые {count} строк; остальные не анализировались.")
                 break
             length = m.end() - m.start()
-            snippet = data[m.start():m.start()+min(length, MAX_STRING_BYTES)]
+            snippet = data[m.start():m.start()+min(length, MAX_ANALYSIS_STRING_BYTES)]
+            if length > MAX_ANALYSIS_STRING_BYTES:
+                limits.append(f"{label}: строка по смещению 0x{m.start():x} проверена только "
+                              f"в пределах первых {MAX_ANALYSIS_STRING_BYTES} байт.")
             result.append(dict(encoding=label, text=snippet.decode(label), length=length,
                                **locate(m.start(), sections)))
             count += 1
     return sorted(result, key=lambda s: s["offset"])
+
+
+def string_previews(strings):
+    result = []
+    for row in strings:
+        scale = 2 if row["encoding"] == "UTF-16LE" else 1
+        text = row["text"][:MAX_STRING_BYTES // scale]
+        result.append(dict(row, text=text, truncated=len(text) * scale < row["length"]))
+    return result
 
 
 def read_imports(pe, sections, warnings):

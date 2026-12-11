@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 
 import pefile
 
-from .pe import extract_strings, read_imports, sections_of, string_value
+from .pe import extract_strings, read_imports, sections_of, string_previews, string_value
 
 PATTERNS = {
     "url": re.compile(r"(?:https?|ftp)://[^\s<>\x00\"']{1,500}", re.I),
@@ -63,9 +63,11 @@ def inspect_properties(data, path, report, strings=None):
                 text=True, errors="replace", timeout=2, check=True).stdout.strip()[:1000]
         except (OSError, subprocess.SubprocessError):
             report["warnings"].append("Определение типа содержимого утилитой file недоступно.")
-    details["strings"] = strings if strings is not None else extract_strings(data, [], report["limits"])
-    details["indicators"] = indicators(details["strings"])
-    details["indicator_scope"] = "Индикаторы извлечены из показанных строк. Совпадения требуют проверки контекста."
+    strings = strings if strings is not None else extract_strings(data, [], report["limits"])
+    details["strings"] = string_previews(strings)
+    details["indicators"] = indicators(strings)
+    details["indicator_scope"] = ("Индикаторы извлечены из проверенных строк, включая текст за пределами "
+                                  "показанных фрагментов. Совпадения требуют проверки контекста.")
     if len(details["indicators"]) == 200:
         report["limits"].append("Показаны первые 200 потенциальных индикаторов.")
     report["stages"]["properties"] = "completed"

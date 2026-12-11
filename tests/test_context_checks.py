@@ -1,5 +1,12 @@
 import base64
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from decompai.pipeline import analyze
+from decompai.static_analysis.pe import MAX_ANALYSIS_STRING_BYTES, MAX_STRING_BYTES, MAX_STRINGS
 from decompai.static_analysis.context_checks import inspect
 
 class ContextTests(unittest.TestCase):
@@ -49,3 +56,57 @@ class ContextTests(unittest.TestCase):
         self.assertFalse(report['findings'])
         report=self.report('certutil -urlcache -f https://example.invalid/a'); inspect(report)
         self.assertEqual(len(report['findings']),1)
+
+
+class StringPipelineTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = patch.dict(os.environ, DECOMPAI_DB_CONFIG='')
+        env.start()
+        self.addCleanup(env.stop)
+        self.sample = (Path(__file__).resolve().parents[1] / 'examples' / 'empty.exe').read_bytes()
+
+    def scan(self, tail):
+        path = self.root / 'control.exe'
+        path.write_bytes(self.sample + b'\0' + tail)
+        return analyze(path, self.root / 'out', static_only=True)[0]
+
+    def test_commands_and_indicators_beyond_preview_keep_exact_offsets(self):
+        command = 'Write-Output "hello"'
+        encoded = base64.b64encode(command.encode('utf-16le')).decode()
+        prefix = 'A' * 300 + ' '
+        url = 'https://long-string.example.test/check'
+        text = prefix + 'powershell -enc ' + encoded + ' ' + url
+        for encoding, scale in (('ascii', 1), ('utf-16le', 2)):
+            with self.subTest(encoding=encoding):
+                report = self.scan(text.encode(encoding))
+                findings = [f for f in report['findings'] if f['rule'] == 'CONTEXT_ENCODED_COMMAND']
+                self.assertEqual(len(findings), 1)
+                evidence = next(e for e in report['evidence'] if e['id'] == findings[0]['evidence_ids'][0])
+                self.assertEqual(evidence['offset'], len(self.sample) + 1 + len(prefix) * scale)
+                self.assertEqual(report['decoded_commands'][0]['text'], command)
+                self.assertEqual(report['heuristic']['score'], 35)
+                self.assertEqual(report['stages']['context'], 'completed')
+                self.assertEqual(report['stages']['strings'], 'completed')
+                indicator = next(i for i in report['properties']['indicators'] if i['value'] == url)
+                self.assertEqual(indicator['offset'], len(self.sample) + 1 + text.index(url) * scale)
+                row = next(s for s in report['properties']['strings'] if s['offset'] == len(self.sample) + 1)
+                self.assertLessEqual(len(row['text']) * scale, MAX_STRING_BYTES)
+                self.assertTrue(row['truncated'])
+                self.assertNotIn(encoded, row['text'])
+                self.assertEqual(report['properties']['strings'], report['pe']['strings'])
+
+    def test_analysis_length_and_string_count_limits_mark_partial(self):
+        tails = [b'A' * (MAX_ANALYSIS_STRING_BYTES + 1),
+                 b'benign-string\0' * (MAX_STRINGS // 2 + 1)]
+        for tail in tails:
+            with self.subTest(size=len(tail)):
+                report = self.scan(tail)
+                self.assertEqual(report['stages']['strings'], 'partial')
+                self.assertEqual(report['stages']['context'], 'partial')
+                self.assertEqual(report['stages']['static'], 'partial')
+                self.assertEqual(report['verdict'], 'недостаточно данных')
+                self.assertTrue(report['limits'])
+                self.assertTrue(any('не проверена' in note for note in report['context_notes']))

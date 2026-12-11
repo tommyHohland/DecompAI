@@ -208,7 +208,8 @@ function showDetails() {
   if (report.signature_check?.output) detailList(body, "Протокол проверки подписи", [report.signature_check.output]);
   detailList(body, "Декодированные команды (не выполнялись)", (report.decoded_commands || []).map(c => hex(c.source_offset) + " · " + c.text));
   detailList(body, "Ограничения контекстных проверок", report.context_notes || []);
-  detailList(body, "Строки", (properties.strings || pe.strings || []).map(s => hex(s.offset) + " · " + s.encoding + " · " + s.text));
+  detailList(body, "Строки", (properties.strings || pe.strings || []).map(s =>
+    hex(s.offset) + " · " + s.encoding + (s.truncated ? " · фрагмент" : "") + " · " + s.text));
   detailList(body, "Ограничения и предупреждения", [...report.warnings, ...report.limits, ...(pe.parser_warnings || [])]);
 }
 
