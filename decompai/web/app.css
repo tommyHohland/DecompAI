@@ -301,6 +301,12 @@ h1 span { color: var(--accent); }
 .heuristic-card { margin: 0 0 25px; border-radius: 0; border-top: 0; padding: 22px; }
 .secondary { border-radius: 0; }
 button:disabled { cursor: not-allowed; }
+.threat-types { border: 1px solid var(--edge); padding: 18px; margin: 14px 0; overflow-wrap: anywhere; }
+.threat-types .panel-title { margin-top: 0; }
+.threat-type { padding: 12px 0; border-top: 1px solid var(--edge); }
+.threat-type .tag { margin-left: 10px; }
+.threat-type p { margin: 8px 0; font-size: 13px; }
+.threat-type .proof-link { margin-right: 12px; }
 .tabs { gap: 10px; }
 .tab { padding: 0 20px; min-height: 58px; }
 .tab.active { color: var(--accent); border-bottom-color: var(--accent); }

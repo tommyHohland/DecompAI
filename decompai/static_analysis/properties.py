@@ -65,6 +65,8 @@ def inspect_properties(data, path, report, strings=None):
             report["warnings"].append("Определение типа содержимого утилитой file недоступно.")
     strings = strings if strings is not None else extract_strings(data, [], report["limits"])
     details["strings"] = string_previews(strings)
+    details["string_count"] = len(strings)
+    details["strings_displayed"] = len(details["strings"])
     details["indicators"] = indicators(strings)
     details["indicator_scope"] = ("Индикаторы извлечены из проверенных строк, включая текст за пределами "
                                   "показанных фрагментов. Совпадения требуют проверки контекста.")
@@ -118,9 +120,19 @@ def inspect_properties(data, path, report, strings=None):
                     if len(info["resources"]) >= 512:
                         report["limits"].append("Показаны первые 512 ресурсов.")
                         break
+                    rva, size = entry.struct.OffsetToData, entry.struct.Size
+                    try:
+                        offset = pe.get_offset_from_rva(rva)
+                    except pefile.PEFormatError:
+                        offset = -1
+                    binary_resource = typ.id == 10 or typ.name is not None or (typ.id or 0) >= 256
+                    entropy_bytes = min(size, 64 * 1024) if binary_resource and 0 <= offset <= len(data) - size else 0
+                    resource_entropy = entropy(data[offset:offset + entropy_bytes]) if entropy_bytes else None
                     info["resources"].append(dict(type=str(typ.name) if typ.name else pefile.RESOURCE_TYPE.get(typ.id, str(typ.id)),
                         name=str(name.name) if name.name else str(name.id), language=lang.id,
-                        rva=entry.struct.OffsetToData, size=entry.struct.Size))
+                        rva=rva, size=size, offset=offset if offset >= 0 else None,
+                        entropy=resource_entropy, entropy_bytes=entropy_bytes,
+                        opaque=bool(binary_resource and entropy_bytes >= 128 and resource_entropy >= 7.0)))
     except (ValueError, pefile.PEFormatError, IndexError, OverflowError) as exc:
         report["warnings"].append("Экспорты/ресурсы PE: " + str(exc))
     end = max([pe.OPTIONAL_HEADER.SizeOfHeaders] + [

@@ -2,8 +2,9 @@
 import re
 
 from .call_graph import CALL_GROUPS, CALL_LABELS, annotate
+from .static_analysis.threats import CAPABILITY_RULES
 
-VERSION = "3"
+VERSION = "5"
 # Normalized Windows sensor records supplied via --trace, scoped to sample_sha256.
 TRACE_WEIGHTS = {
     "fileless_executable_module": (45, "Исполняемый модуль без файла"),
@@ -21,8 +22,10 @@ WEIGHTS = {
     "wx": 10, "entry": 10, "packed_code": 10, "yara": 30,
     "certificate": 15, "injection": 30, "memory_loader": 20,
     "crypto_files": 15, "anti_debug": 5,
+    "threat_type": 25,
 }
 WEIGHTS.update({key: value[0] for key, value in TRACE_WEIGHTS.items()})
+WEIGHTS.update({key: value[1] for key, value in CAPABILITY_RULES.items()})
 LABELS = {
     **{key: value[1] for key, value in TRACE_WEIGHTS.items()},
     "system_lookalike": "Имя похоже на системное",
@@ -36,13 +39,17 @@ LABELS = {
     "entry": "Необычное расположение точки входа",
     "packed_code": "Высокая энтропия исполняемой секции",
     "yara": "Совпадения специализированных YARA-правил",
+    "threat_type": "Сочетание общих признаков типа угрозы",
     "certificate": "Сертификат из блок-листа CSCB",
     **CALL_LABELS,
 }
+LABELS.update({key: value[0] for key, value in CAPABILITY_RULES.items()})
 STAGES = {
     "context": "Имя и команды в содержимом",
     "properties": "Свойства содержимого", "headers": "Заголовки PE",
     "imports": "Импорты", "strings": "Строки", "disassembly": "ASM", "ghidra": "Ghidra",
+    "threat_classification": "Определение типа угрозы",
+    "code_features": "Константы и возможности кода",
 }
 
 
@@ -87,7 +94,16 @@ def score(report):
         refs = [evidence[e] for e in finding.get("evidence_ids", []) if e in evidence]
         # Source evidence matters; a third-party rule named PE_WX_SECTION or
         # GHIDRA_INJECTION must not impersonate a local detector.
-        if finding.get("context_bucket") in ("disguise", "system_lookalike", "encoded_command", "system_tool") and any(e["source"] == "static.context" for e in refs):
+        if (finding.get("classification_method") == "static-capability-rules"
+                and finding.get("source", "").startswith("DecompAI static threat rules v")
+                and len(finding.get("capabilities", [])) >= 2
+                and any(e["source"] in ("pe.import", "ghidra", "static.code") for e in refs)):
+            credit("threat_type", [finding["id"]])
+        elif (finding.get("capability_bucket") in CAPABILITY_RULES
+              and finding.get("source", "").startswith("DecompAI static threat rules v")
+              and any(e["source"] in ("pe.import", "ghidra", "static.code") for e in refs)):
+            credit(finding["capability_bucket"], [finding["id"]])
+        elif finding.get("context_bucket") in ("disguise", "system_lookalike", "encoded_command", "system_tool") and any(e["source"] == "static.context" for e in refs):
             credit(finding["context_bucket"], [finding["id"]])
         elif rule == "PE_WX_SECTION" and any(e["source"] == "pe.section" for e in refs):
             credit("wx", [finding["id"]])
@@ -116,9 +132,11 @@ def score(report):
     if report.get("input_status") != "supported":
         constraints.insert(0, report.get("input_reason") or "Неподдерживаемый тип кода.")
     positive = any(item["points"] > 0 for item in buckets.values())
-    available = positive or (report.get("input_status") == "supported" and stages.get("static") != "failed")
+    available = positive or (report.get("input_status") == "supported" and stages.get("static") == "completed")
     if "encoded_powershell_launch" in buckets:
         buckets.pop("encoded_command", None)
+    if "memory_loader" in buckets:
+        buckets.pop("api_staging", None)
     raw = sum(item["points"] for item in buckets.values())
     points = max(0, min(100, raw)) if available else None
     level = "unavailable" if points is None else (

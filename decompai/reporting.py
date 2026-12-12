@@ -34,11 +34,17 @@ def describe(report):
              "Решение: " + report["route"] + " — " + safe(report["reason"]),
              "Покрытие: " + safe(report["input_reason"]),
              "Песочница: " + report["sandbox"]["reason"], ""]
-    for cl in report["classes"]:
-        lines.append(f"Гипотеза: {cl['name']} | уверенность: {cl['confidence']} | "
+    for cl in report.get("classes", []):
+        lines.append(f"Тип угрозы (гипотеза): {cl['name']} | уверенность: {cl['confidence']} | "
                      f"{cl['basis']} | {', '.join(cl['finding_ids'])}")
-    if not report["classes"]:
+        if cl.get("indicators"):
+            lines.append("  Признаки: " + "; ".join(cl["indicators"]))
+    if not report.get("classes"):
         lines.append("Тип угрозы не установлен.")
+    classification = report.get("threat_classification")
+    if classification:
+        lines.append("Классификация типов: " + classification["status"] + " | правила v" + classification["version"])
+        lines.append(classification.get("reason") or classification["note"])
     for family in report.get("families", []):
         lines.append(f"Семейство: {safe(family['name'])} | уверенность: {family['confidence']} | "
                      + ", ".join(family["finding_ids"]))

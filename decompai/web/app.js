@@ -10,6 +10,8 @@ const stageNames = [
   ["imports", "Таблица импорта", "IAT"],
   ["strings", "Строки файла", "ASCII / UTF-16"],
   ["disassembly", "Дизассемблирование", "ASM"],
+  ["code_features", "Константы и возможности кода", "STATIC"],
+  ["threat_classification", "Определение типа угрозы", "STATIC"],
   ["ghidra", "Углублённый разбор", "Ghidra"],
   ["sandbox", "Песочница Speakeasy", "Эмуляция"],
 ];
@@ -102,6 +104,35 @@ function jumpToFinding(id) {
   node.querySelector("summary").focus();
   node.scrollIntoView({block: "center"});
 }
+
+function renderThreatTypes(parent, result) {
+  parent.replaceChildren(element("h2", "Типы угроз", "panel-title"));
+  if (!result) {
+    parent.append(empty(busy ? "Определение типа угрозы…" : "Тип угрозы появится после проверки файла."));
+    return;
+  }
+  const classes = result.classes || [];
+  if (!classes.length) parent.append(empty("Тип угрозы не установлен."));
+  for (const item of classes) {
+    const card = element("div", undefined, "threat-type");
+    card.append(element("strong", capitalize(item.name) + " · гипотеза"),
+      element("span", "Уверенность: " + item.confidence, "tag"), element("p", item.basis));
+    if (item.indicators?.length) card.append(element("p", "Признаки: " + item.indicators.join("; ") + "."));
+    for (const id of item.finding_ids || []) {
+      if (!(result.findings || []).some(f => f.id === id)) continue;
+      const link = element("button", id + " · доказательства →", "proof-link");
+      link.onclick = () => jumpToFinding(id);
+      card.append(link);
+    }
+    parent.append(card);
+  }
+  const info = result.threat_classification;
+  if (!info) parent.append(empty("Отчёт создан прежней версией. Для определения типа перезапустите сервер и выполните реанализ."));
+  if (info?.status === "partial") parent.append(empty("Классификация частичная: часть импортов, строк или кода недоступна."));
+  if (info?.reason) parent.append(empty(info.reason));
+  if (info?.note) parent.append(empty(info.note));
+}
+
 function showDetection() {
   const sandbox = report?.sandbox;
   const sandboxStatus = sandbox?.status;
@@ -122,10 +153,6 @@ function showDetection() {
            : "Файл анализируется на этом компьютере без запуска программы.";
   const matches = byId("matches");
   matches.replaceChildren();
-  if (report && report.classes.length) {
-    matches.append(element("h2", "Классификация угроз", "panel-title"));
-    matches.append(element("p", report.classes.map(c => capitalize(c.name) + " · уверенность " + c.confidence).join(" / "), "empty"));
-  }
   if (report?.findings.length) {
     const list = element("div", undefined, "finding");
     for (const finding of report.findings) {
@@ -781,6 +808,7 @@ function showSandbox() {
 }
 
 function updateReport(file) {
+  renderThreatTypes(byId("threat-types"), report);
   let status = "Ожидание файла", tone = "";
   if (busy) {
     status = sandboxMode ? "Полный анализ: Ghidra + песочница…" : deepMode ? "Углублённый анализ Ghidra…" : "Анализируем файл…";

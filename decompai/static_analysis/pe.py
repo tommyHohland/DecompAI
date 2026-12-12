@@ -8,6 +8,8 @@ MAX_IMPORTS = 2048
 MAX_STRINGS = 400
 MAX_STRING_BYTES = 256
 MAX_ANALYSIS_STRING_BYTES = 64 * 1024
+MAX_ANALYSIS_STRINGS = 100000
+MAX_ANALYSIS_TEXT_BYTES = 16 * 1024 * 1024
 
 
 class InputError(ValueError):
@@ -111,28 +113,41 @@ def locate(offset, sections):
 
 
 def extract_strings(data, sections, limits):
-    """Extract bounded analysis text; report previews are shortened separately."""
+    """Separate analysis coverage from the much smaller display budget."""
     result = []
+    inspected_bytes = 0
     for label, pattern in (("ASCII", rb"[ -~]{5,}"), ("UTF-16LE", rb"(?:[ -~]\x00){5,}")):
-        count = 0
         for m in re.finditer(pattern, data):
-            if count == MAX_STRINGS // 2:
-                limits.append(f"{label}: проверены первые {count} строк; остальные не анализировались.")
-                break
+            if len(result) >= MAX_ANALYSIS_STRINGS or inspected_bytes >= MAX_ANALYSIS_TEXT_BYTES:
+                limits.append("Достигнут общий лимит анализа строк "
+                              f"({MAX_ANALYSIS_STRINGS} строк / {MAX_ANALYSIS_TEXT_BYTES} байт); "
+                              "оставшееся содержимое не проверено.")
+                return sorted(result, key=lambda s: s["offset"])
             length = m.end() - m.start()
-            snippet = data[m.start():m.start()+min(length, MAX_ANALYSIS_STRING_BYTES)]
-            if length > MAX_ANALYSIS_STRING_BYTES:
+            checked = min(length, MAX_ANALYSIS_STRING_BYTES, MAX_ANALYSIS_TEXT_BYTES - inspected_bytes)
+            if label == "UTF-16LE":
+                checked -= checked % 2
+            if not checked:
+                limits.append("Исчерпан общий лимит байтов анализа строк; оставшееся содержимое не проверено.")
+                return sorted(result, key=lambda s: s["offset"])
+            snippet = data[m.start():m.start()+checked]
+            inspected_bytes += checked
+            if length > checked:
                 limits.append(f"{label}: строка по смещению 0x{m.start():x} проверена только "
-                              f"в пределах первых {MAX_ANALYSIS_STRING_BYTES} байт.")
+                              f"в пределах первых {checked} байт.")
             result.append(dict(encoding=label, text=snippet.decode(label), length=length,
                                **locate(m.start(), sections)))
-            count += 1
     return sorted(result, key=lambda s: s["offset"])
 
 
 def string_previews(strings):
     result = []
+    counts = {}
     for row in strings:
+        label = row["encoding"]
+        counts[label] = counts.get(label, 0) + 1
+        if counts[label] > MAX_STRINGS // 2:
+            continue
         scale = 2 if row["encoding"] == "UTF-16LE" else 1
         text = row["text"][:MAX_STRING_BYTES // scale]
         result.append(dict(row, text=text, truncated=len(text) * scale < row["length"]))

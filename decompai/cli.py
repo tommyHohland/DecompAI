@@ -77,6 +77,11 @@ def main():
     except OSError as exc:
         parser.exit(2, "Не удалось записать отчёт: " + safe(exc) + "\n")
     print(report["verdict"], "—", safe(report["reason"]))
+    if report.get("classes"):
+        print("Типы угроз (гипотезы): " + "; ".join(
+            safe(item["name"]) + " — уверенность " + safe(item["confidence"]) for item in report["classes"]))
+    else:
+        print("Тип угрозы не установлен.")
     print(safe(directory / "report.json"))
     print(safe(directory / "findings.txt"))
     if "trace_error" in report:

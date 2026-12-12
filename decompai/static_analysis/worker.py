@@ -14,6 +14,7 @@ from .certificates import extract_certificates, verify_signature
 from .context_checks import inspect_strings
 from .properties import inspect_properties
 from .yara_descriptions import describe_rule
+from . import threats, code_features
 
 INFORMATION_RULE_FILES = {
     "packer_compiler_signatures.yar", "peid.yar", "crypto_signatures.yar",
@@ -119,6 +120,7 @@ def inspect(path, digest, checkpoint=None, trace=None):
         result["warnings"].append("Проверка строк ограничена лимитами; часть содержимого не проверена.")
     pe = inspect_properties(data, path, result, strings)
     inspect_strings(result, strings, complete=not string_limits)
+    threats.inspect_strings(result, strings, complete=not string_limits)
     extract_certificates(data, result, pe)
     verify_signature(path, result, pe)
     external = path.with_name("external.yarc")
@@ -207,6 +209,10 @@ def inspect(path, digest, checkpoint=None, trace=None):
     result["stages"].update(import_calls=status, disassembly=status)
     static_facts(result)
     code.annotate(result)
+    code_features.inspect(data, result)
+    threats.inspect_strings(result, result["code_features"]["strings"],
+                            complete=result["stages"]["threat_strings"] == "completed",
+                            append=True)
     return result
 
 

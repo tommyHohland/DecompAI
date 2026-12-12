@@ -2,7 +2,10 @@
 from collections import defaultdict
 
 CLASSES = {"worm": "червь", "trojan": "троян", "rootkit": "руткит",
-           "ransomware": "шифровальщик", "wiper": "вайпер"}
+           "encryptor": "шифровальщик", "ransomware": "вымогатель", "wiper": "вайпер",
+           "backdoor": "бэкдор", "downloader": "загрузчик", "spyware": "стилер",
+           "keylogger": "кейлоггер"}
+CLASSES["dropper"] = "дроппер"
 # Normalized observation API for the future collector. Sources identify sensors,
 # record_id identifies the original event (reformatting one event adds no proof).
 BEHAVIORS = {
@@ -102,10 +105,12 @@ def classify(report):
         elif "behavior" in kinds:
             confidence, basis = "средняя", "согласованные наблюдения одного объекта"
         else:
-            confidence, basis = "низкая", "набор статических признаков семейства"
+            confidence, basis = "низкая", "сочетание статических признаков возможностей программы"
         report["classes"].append(dict(category=category, name=CLASSES[category],
                                       confidence=confidence, basis=basis,
-                                      finding_ids=[f["id"] for f in findings]))
+                                      finding_ids=[f["id"] for f in findings],
+                                      indicators=list(dict.fromkeys(label for f in findings
+                                          for label in f.get("capability_labels", [])))))
 
 
 def decide(report):

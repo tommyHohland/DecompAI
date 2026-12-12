@@ -11,7 +11,7 @@ from .classifier import classify, decide
 from .correlation.trace import read_trace
 from .dynamic_analysis import sandbox_status
 from .reporting import safe, save
-from .static_analysis import context_checks
+from .static_analysis import context_checks, threats
 from .static_analysis.supervisor import parse_in_worker, snapshot
 
 
@@ -132,6 +132,7 @@ def analyze(path, out, static_only=False, trace_path=None, *, display_name=None,
     if report["sha256"]:
         database.match_certificates(report)
     context_checks.inspect(report)
+    threats.inspect(report)
     classify(report)
     report["heuristic"] = heuristics.score(report)
     report["verdict"], report["route"], report["reason"] = decide(report)

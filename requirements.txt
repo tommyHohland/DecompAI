@@ -6,6 +6,6 @@ psutil==7.1.3
 psycopg[binary]==3.2.10
 cryptography==46.0.3
 
-# Install the decompai command from the current checkout.
+# Keep the command and web assets bound to this checkout during development.
 # Optional emulation sandbox (Python 3.10+): pip install -e ".[sandbox]"
-.
+-e .
