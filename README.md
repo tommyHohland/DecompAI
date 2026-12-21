@@ -36,7 +36,7 @@ py -3.12 -m venv .venv
 | [Серверный API](docs/server.md) | Авторизация, параметры запросов и примеры для PowerShell |
 | [Песочница](docs/sandbox.md) | Speakeasy, изоляция, результаты и ограничения |
 | [Ghidra](docs/ghidra.md) | JDK, настройка, граф вызовов, декомпиляция и кэш |
-| [Базы индикаторов](docs/feeds.md) | PostgreSQL, YARA, MalwareBazaar, импорт и обновления |
+| [Базы индикаторов](docs/feeds.md) | PostgreSQL, YARA, MalwareBazaar, импорт и [ежедневное обновление](docs/feeds.md#ежедневное-обновление) |
 | [Типы угроз](docs/threats.md) | Правила классификации, эвристический рейтинг и доказательства |
 | [Лимиты](docs/limits.md) | Справочник, генерируемый из исходного кода |
 | [Архитектура](docs/architecture.md) | Модули, pipeline и модель данных |

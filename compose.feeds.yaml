@@ -1,0 +1,29 @@
+# Optional overlay. Supply two paths on the Docker host, never JSON in the YAML.
+services:
+  feeds:
+    build: .
+    command: ["python", "-m", "decompai.feeds.daily", "--loop"]
+    restart: unless-stopped
+    environment:
+      DECOMPAI_DB_CONFIG: /run/secrets/database
+      DECOMPAI_FEEDS_CONFIG: /run/secrets/feeds
+      TZ: ${DECOMPAI_FEEDS_TZ:-Etc/UTC}
+    secrets: [database, feeds]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 1280m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
+secrets:
+  database:
+    file: ${DECOMPAI_DB_CONFIG:?Set the database.json path on the Docker host}
+  feeds:
+    file: ${DECOMPAI_FEEDS_CONFIG:?Set the feeds.json path on the Docker host}
