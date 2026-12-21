@@ -16,7 +16,7 @@ from .sources import (
 SOURCES = ("yara", "hashes", "certificates")
 
 
-def update(config, only=None, config_path=None, hours=168, force=False):
+def update(config, only=None, config_path=None, hours=168, force=False, *, since=None):
     selected = tuple(dict.fromkeys(only or SOURCES))
     if not set(selected).issubset(SOURCES) or not 1 <= hours <= 168:
         raise UpdateError("Укажите источники yara/hashes/certificates и --hours от 1 до 168.")
@@ -24,7 +24,10 @@ def update(config, only=None, config_path=None, hours=168, force=False):
     if any(s in selected for s in ("hashes", "certificates")) and not key:
         raise UpdateError("Задайте malwarebazaar_api_key в feeds.json или DECOMPAI_BAZAAR_API_KEY.")
     result = {}
-    with update_transaction(config) as conn, tempfile.TemporaryDirectory(prefix="decompai-feeds-") as temp:
+    with update_transaction(config, since=since, sources=selected) as conn, \
+            tempfile.TemporaryDirectory(prefix="decompai-feeds-") as temp:
+        if conn is None:
+            return dict(status="current", sources={})
         root = Path(temp)
         for source in selected:
             previous = previous_update(conn, source)

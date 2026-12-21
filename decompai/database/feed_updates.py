@@ -119,12 +119,23 @@ def rebuild_yara(conn, downloaded, details, manifest):
 
 
 @contextmanager
-def update_transaction(config):
+def update_transaction(config, *, since=None, sources=()):
     with connect(config, importing=True) as conn:
         conn.autocommit = True
         # Session lock survives the short schema migration and releases on close.
         if not conn.execute("SELECT pg_try_advisory_lock(%s) AS locked", (LOCK_ID,)).fetchone()["locked"]:
             raise UpdateError("Уже выполняется другое обновление баз.")
+        if since is not None:
+            # Check under the same lock as publication. A second scheduler may
+            # have completed the work between wake-up and taking the lock.
+            conn.execute("SET lock_timeout = '3s'")
+            conn.execute("SET statement_timeout = '5min'")
+            if conn.execute("SELECT to_regclass('indicator_updates') AS name").fetchone()["name"]:
+                rows = conn.execute("SELECT source FROM indicator_updates WHERE updated_at >= %s",
+                                    (since,)).fetchall()
+                if set(sources).issubset({row["source"] for row in rows}):
+                    yield None
+                    return
         conn.execute(SCHEMA)
         with conn.transaction():
             yield conn

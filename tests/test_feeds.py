@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import io
 import json
+import logging
 import os
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from urllib.request import Request
 import test_database as fixtures
 from decompai import database, feeds
 from decompai.cli import analyze
+from decompai.feeds import daily
 
 DIGEST = hashlib.sha256(fixtures.EXAMPLE.read_bytes()).hexdigest()
 CERT = dict(thumbprint_algorithm="SHA256", thumbprint="b" * 64,
@@ -48,6 +50,20 @@ def fixture_download(url, **kwargs):
 
 
 class FeedTests(unittest.TestCase):
+    def test_daily_boundary_and_catch_up(self):
+        deadline = datetime(2026, 1, 1, 4)
+        self.assertEqual(daily.last_deadline(deadline - timedelta(seconds=1)),
+                         datetime(2025, 12, 31, 4))
+        self.assertEqual(daily.last_deadline(deadline), deadline)
+        self.assertEqual(daily.last_deadline(deadline + timedelta(hours=11)), deadline)
+
+    def test_daily_errors_do_not_log_connection_details(self):
+        with patch.object(database, "configuration", return_value={"password": "private"}), \
+                patch.object(daily, "update", side_effect=ValueError("private")), \
+                self.assertLogs("daily") as logs:
+            self.assertEqual(daily.run_once(logging.getLogger("daily")), 2)
+        self.assertNotIn("private", str(logs.output))
+
     def test_hours_argument_validation(self):
         self.assertEqual(feeds.hours("48"), 48)
         for value in ("0", "169", "abc", ""):
@@ -138,6 +154,30 @@ class FeedDatabaseTests(unittest.TestCase):
         with patch.object(feeds.sources, "download", side_effect=fixture_download), \
              patch.object(feeds, "configuration", return_value="test-key"):
             return feeds.update(self.config, **kwargs)
+
+    def test_daily_skip_and_manual_updates(self):
+        since = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.run_update(only=["hashes"])
+        self.assertEqual(self.run_update(since=since)["status"], "completed")
+        with patch.object(feeds.sources, "download", side_effect=AssertionError("duplicate download")), \
+                patch.object(feeds, "configuration", return_value="test-key"):
+            self.assertEqual(feeds.update(self.config, since=since)["status"], "current")
+        self.assertEqual(self.run_update()["status"], "completed")
+        with database.connect() as conn:
+            conn.execute("UPDATE indicator_updates SET updated_at=%s WHERE source='certificates'",
+                         (since - timedelta(days=1),))
+        self.assertEqual(self.run_update(since=since)["status"], "completed")
+
+    def test_daily_retry_after_rollback(self):
+        self.run_update()
+        since = datetime.now(timezone.utc)
+        before = self.snapshot()
+        with patch.object(feeds, "import_blocklist", side_effect=feeds.UpdateError("offline")), \
+                self.assertRaises(feeds.UpdateError):
+            self.run_update(since=since)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.run_update(since=since)["status"], "completed")
+        self.assertEqual(self.run_update(since=since)["status"], "current")
 
     def snapshot(self):
         with database.connect() as conn:
